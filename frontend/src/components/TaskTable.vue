@@ -4,97 +4,84 @@ import { useTaskStore } from '../stores/tasks'
 import ConfirmDialog from './ConfirmDialog.vue'
 
 const props = defineProps({
-  tasks: {
-    type: Array,
-    default: () => []
-  },
-  showCompletedActions: {
-    type: Boolean,
-    default: false
-  }
+  tasks: { type: Array, default: () => [] },
+  showCompletedActions: { type: Boolean, default: false },
 })
 
+const emit = defineEmits(['finish-error'])
 const store = useTaskStore()
 const deleteDialogRef = ref(null)
+const finishing = ref(new Set())
+
+const allChecked = computed(() =>
+  props.tasks.length > 0 && props.tasks.every(t => store.selectedIds.has(t.id))
+)
 
 function formatSize(bytes) {
   if (!bytes || bytes === 0) return '—'
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
   let i = 0
-  while (bytes >= 1024 && i < units.length - 1) {
-    bytes /= 1024
+  let n = bytes
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024
     i++
   }
-  return `${bytes.toFixed(1)} ${units[i]}`
-}
-
-function formatSpeedWithLabel(bytesPerSec) {
-  if (!bytesPerSec || bytesPerSec === 0) return ''
-  return `${formatSize(bytesPerSec)}/s`
+  return `${n.toFixed(n >= 10 || i === 0 ? 0 : 1)} ${units[i]}`
 }
 
 function formatSpeed(bytesPerSec) {
-  if (!bytesPerSec || bytesPerSec === 0) return ''
+  if (!bytesPerSec) return ''
   return `${formatSize(bytesPerSec)}/s`
 }
 
-function formatTimeRemaining(bytesRemaining, bytesPerSec) {
-  if (!bytesRemaining || bytesRemaining <= 0 || !bytesPerSec || bytesPerSec <= 0) return '—'
-  const seconds = Math.ceil(bytesRemaining / bytesPerSec)
-  const d = Math.floor(seconds / 86400)
-  const h = Math.floor((seconds % 86400) / 3600)
+function formatEta(task) {
+  if (task.status === 'seeding') return '做种中'
+  if (task.status === 'completed' || props.showCompletedActions) return formatCompletedTime(task.completedAt)
+  const remain = (task.totalSize || 0) - (task.downloaded || 0)
+  if (remain <= 0 || !task.speed) return '—'
+  const seconds = Math.ceil(remain / task.speed)
+  const h = Math.floor(seconds / 3600)
   const m = Math.floor((seconds % 3600) / 60)
-  if (d > 0) return `${d}天${String(h).padStart(2, '0')}时${String(m).padStart(2, '0')}分`
-  if (h > 0) return `${h}时${String(m).padStart(2, '0')}分`
-  return `${m}分`
+  if (h > 48) return `${Math.floor(h / 24)} 天`
+  if (h > 0) return `${h} 小时 ${m} 分`
+  if (m > 0) return `${m} 分`
+  return `${seconds} 秒`
 }
 
 function formatCompletedTime(timestamp) {
   if (!timestamp) return '—'
   const date = new Date(timestamp * 1000)
-  const m = String(date.getMonth() + 1).padStart(2, '0')
-  const d = String(date.getDate()).padStart(2, '0')
-  const h = String(date.getHours()).padStart(2, '0')
-  const min = String(date.getMinutes()).padStart(2, '0')
-  return `${m}-${d} ${h}:${min}`
+  const p = (n) => String(n).padStart(2, '0')
+  return `${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}`
 }
 
-function getStatusClass(status) {
-  const map = {
-    active: 'status-downloading',
-    downloading: 'status-downloading',
-    paused: 'status-paused',
-    completed: 'status-completed',
-    failed: 'status-failed',
-    error: 'status-failed',
-    idle: 'status-paused',
-  }
-  return map[status] || 'status-downloading'
-}
-
-function getStatusText(status) {
-  const map = {
-    active: '下载中',
+function statusText(status) {
+  return {
     downloading: '下载中',
+    active: '下载中',
     paused: '已暂停',
     completed: '已完成',
     failed: '失败',
     error: '失败',
-    idle: '队列中',
-  }
-  return map[status] || status
+    idle: '排队',
+    seeding: '做种中',
+  }[status] || status
 }
 
-function isSelected(id) {
-  return store.selectedIds.has(id)
+function canFinish(task) {
+  if (task.status === 'seeding') return true
+  return ['bt', 'magnet'].includes(task.type)
+    && (task.progress || 0) >= 100
+    && !['completed', 'failed', 'paused'].includes(task.status)
+}
+
+function typeText(type) {
+  return { bt: 'BT', magnet: '磁力', http: 'HTTP', ftp: 'FTP' }[type] || (type || '').toUpperCase()
 }
 
 function handleSelectAll(e) {
-  if (e.target.checked) {
-    store.selectAll()
-  } else {
-    store.clearSelection()
-  }
+  if (e.target.checked) store.selectAll(props.tasks)
+  else store.clearSelection()
 }
 
 async function handleDelete(taskId) {
@@ -104,94 +91,103 @@ async function handleDelete(taskId) {
   }
   const result = await deleteDialogRef.value.show('确定要删除这个任务吗？')
   if (!result.confirmed) return
-  if (result.dontAskAgain) {
-    store.updateSettings({ deleteConfirm: false })
-  }
+  if (result.dontAskAgain) store.updateSettings({ deleteConfirm: false })
   store.removeTask(taskId)
+}
+
+async function handleFinish(task) {
+  if (finishing.value.has(task.id)) return
+  finishing.value = new Set([...finishing.value, task.id])
+  try {
+    await store.finishTask(task.id)
+  } catch (e) {
+    emit('finish-error', e.response?.data?.error || '停止做种失败')
+  } finally {
+    const next = new Set(finishing.value)
+    next.delete(task.id)
+    finishing.value = next
+  }
 }
 </script>
 
 <template>
-  <div class="task-container">
-    <table class="task-table" v-if="tasks.length > 0">
-      <thead>
-        <tr>
-          <th class="col-check">
-            <input type="checkbox" @change="handleSelectAll" :checked="store.selectedIds.size === tasks.length && tasks.length > 0" />
-          </th>
-          <th class="col-name">文件名</th>
-          <th class="col-progress">进度</th>
-          <th class="col-status">状态</th>
-          <th class="col-time">完成时间</th>
-          <th class="col-actions">&nbsp;&nbsp;&nbsp;操作</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="task in tasks" :key="task.id" :data-id="task.id">
-          <td class="col-check">
-            <input type="checkbox" class="task-check" :checked="isSelected(task.id)" @change="store.toggleSelect(task.id)" />
-          </td>
-          <td class="col-name">
-            <div class="task-name">{{ task.name || 'Untitled' }}</div>
-            <div v-if="task.status === 'idle' && task.errorMsg" class="task-hint">{{ task.errorMsg }}</div>
-            <div class="task-url">{{ task.url }}</div>
-            <div class="task-info">
-              <span class="task-size">{{ formatSize(task.downloaded) }} / {{ formatSize(task.totalSize) }}</span>
-              <span v-if="task.speed > 0" class="task-speed">下载: {{ formatSpeedWithLabel(task.speed) }}</span>
-              <span v-if="task.uploadSpeed > 0" class="task-speed upload">上传: {{ formatSpeedWithLabel(task.uploadSpeed) }}</span>
-            </div>
-          </td>
-          <td class="col-progress">
-            <div class="progress-wrap">
-              <div class="progress-bar">
-                <div class="progress-fill" :class="{ done: task.status === 'completed' }" :style="{ width: task.progress + '%' }"></div>
-              </div>
-              <span class="progress-text">{{ task.progress.toFixed(0) }}%</span>
-            </div>
-          </td>
-          <td class="col-status">
-            <span class="status" :class="getStatusClass(task.status)">
-              <span class="status-dot"></span>
-              {{ getStatusText(task.status) }}
-            </span>
-          </td>
-          <td class="col-time">
-            <span class="time-text">{{ showCompletedActions ? formatCompletedTime(task.completedAt) : formatTimeRemaining(task.totalSize - task.downloaded, task.speed) }}</span>
-          </td>
-          <td class="col-actions">
-            <div class="row-actions">
-              <button v-if="!showCompletedActions && (task.status === 'active' || task.status === 'downloading' || task.status === 'idle' || task.status === 'seeding')" class="icon-btn" title="暂停" @click="store.pauseTask(task.id)">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>
-                </svg>
-              </button>
-              <button v-if="!showCompletedActions && task.status === 'paused'" class="icon-btn" title="开始" @click="store.resumeTask(task.id)">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polygon points="5 3 19 12 5 21 5 3"/>
-                </svg>
-              </button>
-              <button class="icon-btn danger" title="删除" @click="handleDelete(task.id)">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
-                </svg>
-              </button>
-            </div>
-          </td>
-        </tr>
-      </tbody>
-    </table>
-
-    <!-- Empty state -->
-    <div class="empty" v-else>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-        <polyline points="7 10 12 15 17 10"/>
-        <line x1="12" y1="15" x2="12" y2="3"/>
-      </svg>
-      <p>暂无下载任务</p>
+  <div class="list" v-if="tasks.length">
+    <div class="head">
+      <label class="check">
+        <input type="checkbox" :checked="allChecked" @change="handleSelectAll" />
+        <span>全选</span>
+      </label>
+      <span>任务</span>
+      <span>进度</span>
+      <span>状态</span>
+      <span>{{ showCompletedActions ? '完成时间' : '剩余' }}</span>
+      <span>操作</span>
     </div>
 
-    <!-- Delete confirmation dialog -->
+    <article v-for="task in tasks" :key="task.id" class="row" :class="{ on: store.selectedIds.has(task.id) }">
+      <label class="check">
+        <input type="checkbox" :checked="store.selectedIds.has(task.id)" @change="store.toggleSelect(task.id)" />
+      </label>
+
+      <div class="identity">
+        <div class="title-line">
+          <span class="type">{{ typeText(task.type) }}</span>
+          <h3 :title="task.name">{{ task.name || '未命名' }}</h3>
+        </div>
+        <p class="url" :title="task.url">{{ task.url }}</p>
+        <p class="meta">
+          <span>{{ formatSize(task.downloaded) }} / {{ formatSize(task.totalSize) }}</span>
+          <span v-if="task.speed > 0" class="dl">↓ {{ formatSpeed(task.speed) }}</span>
+          <span v-if="task.uploadSpeed > 0" class="ul">↑ {{ formatSpeed(task.uploadSpeed) }}</span>
+        </p>
+        <p v-if="task.errorMsg && task.status !== 'completed'" class="hint">{{ task.errorMsg }}</p>
+      </div>
+
+      <div class="progress">
+        <div class="bar">
+          <i :class="task.status" :style="{ width: Math.min(100, task.progress || 0) + '%' }"></i>
+        </div>
+        <b>{{ Math.round(task.progress || 0) }}%</b>
+      </div>
+
+      <div>
+        <span class="chip" :class="task.status">{{ statusText(task.status) }}</span>
+      </div>
+
+      <div class="eta">{{ formatEta(task) }}</div>
+
+      <div class="ops">
+        <button
+          v-if="canFinish(task)"
+          class="finish"
+          :disabled="finishing.has(task.id)"
+          title="停止对外做种，并把文件归入下载目录"
+          @click="handleFinish(task)"
+        >{{ finishing.has(task.id) ? '处理中' : '完成' }}</button>
+        <button
+          v-if="!showCompletedActions && ['downloading', 'active', 'idle', 'seeding'].includes(task.status)"
+          class="icon"
+          title="暂停"
+          @click="store.pauseTask(task.id)"
+        >
+          <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+        </button>
+        <button
+          v-if="!showCompletedActions && task.status === 'paused'"
+          class="icon"
+          title="继续"
+          @click="store.resumeTask(task.id)"
+        >
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5-11-6.5z"/></svg>
+        </button>
+        <button class="icon danger" title="删除" @click="handleDelete(task.id)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/>
+          </svg>
+        </button>
+      </div>
+    </article>
+
     <ConfirmDialog
       ref="deleteDialogRef"
       title="确认删除"
@@ -200,131 +196,191 @@ async function handleDelete(taskId) {
       :show-dont-ask-again="true"
     />
   </div>
+
+  <div class="empty" v-else>
+    <div class="empty-mark">↓</div>
+    <p>{{ showCompletedActions ? '还没有完成的任务' : '没有进行中的任务' }}</p>
+    <span>{{ showCompletedActions ? '下载结束并停止做种后，会出现在这里。' : '添加链接后，任务会显示在这里。' }}</span>
+  </div>
 </template>
 
 <style scoped>
-.task-container {
+.list {
   flex: 1;
-  overflow-y: auto;
-  padding: 16px 24px;
+  min-height: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  overflow: auto;
 }
-
-.task-table {
-  width: 100%;
-  border-collapse: collapse;
+.head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
 }
-
-.task-table th {
-  text-align: left;
-  padding: 10px 12px;
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--muted);
-  border-bottom: 1px solid var(--border);
-}
-
-.task-table td {
-  text-align: left;
-  padding: 12px;
-  border-bottom: 1px solid var(--border);
-  vertical-align: middle;
-}
-
-.task-table tr:hover td { background: var(--surface); }
-.task-table tr:last-child td { border-bottom: none; }
-
-.col-check { width: 40px; text-align: left; }
-.col-name { min-width: 100px; flex: 1; text-align: left; }
-.col-progress { width: 140px; text-align: left; }
-.col-status { width: 90px; text-align: left; }
-.col-time { width: 140px; text-align: left; }
-.col-actions { width: 100px; flex-shrink: 0; text-align: left; }
-
-.row-actions {
-  display: flex;
-  gap: 4px;
+.head, .row {
+  display: grid;
+  grid-template-columns: 36px minmax(220px, 1.6fr) 150px 92px 108px 148px;
+  gap: 12px;
   align-items: center;
-  justify-content: flex-start;
+  padding: 0 16px;
 }
-
-.task-name { font-weight: 500; text-align: left; }
-.task-hint { font-size: 12px; color: #999; text-align: left; margin-top: 2px; }
-.task-url { font-size: 11px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 300px; text-align: left; }
-.task-info { display: flex; gap: 8px; font-size: 11px; color: var(--muted); margin-top: 2px; flex-wrap: wrap; }
-.task-speed { color: var(--accent); }
-.task-speed.upload { color: var(--muted); }
-
-.progress-wrap { display: flex; align-items: center; gap: 6px; }
-.progress-bar {
+.head {
+  height: 40px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--border);
+}
+.row {
+  min-height: 84px;
+  border-bottom: 1px solid var(--border);
+}
+.row:last-of-type { border-bottom: 0; }
+.row:hover, .row.on { background: #f8fbfa; }
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.check input { accent-color: var(--accent); }
+.identity { min-width: 0; padding: 12px 0; }
+.title-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.title-line h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.type {
+  flex-shrink: 0;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-weight: 650;
+}
+.url, .meta, .hint { margin: 3px 0 0; font-size: 12px; color: var(--muted); }
+.url {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.meta { display: flex; gap: 10px; font-variant-numeric: tabular-nums; }
+.dl { color: var(--accent); }
+.ul { color: var(--warning); }
+.hint { color: #8a5a12; }
+.progress { display: flex; align-items: center; gap: 8px; }
+.bar {
   flex: 1;
-  height: 4px;
-  background: var(--border);
-  border-radius: 2px;
+  height: 6px;
+  border-radius: 99px;
+  background: #e6edf2;
   overflow: hidden;
 }
-
-.progress-fill {
-  height: 100%;
-  background: var(--accent);
-  border-radius: 2px;
-  transition: width 0.3s ease;
+.bar i { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+.bar i.completed { background: var(--success); }
+.bar i.seeding { background: var(--warning); }
+.bar i.failed, .bar i.error { background: var(--danger); }
+.bar i.paused, .bar i.idle { background: #98a6b5; }
+.progress b {
+  width: 36px;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
 }
-
-.progress-fill.done { background: var(--success); }
-.progress-text { font-size: 10px; color: var(--muted); min-width: 28px; text-align: left; font-variant-numeric: tabular-nums; }
-
-.time-text { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; text-align: left; }
-
-.status {
+.chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 8px;
-  border-radius: 4px;
-  font-size: 11px;
-  text-align: left;
-  font-weight: 500;
-}
-
-.status-downloading { background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
-.status-paused { background: color-mix(in srgb, var(--warning) 15%, transparent); color: var(--warning); }
-.status-completed { background: color-mix(in srgb, var(--success) 15%, transparent); color: var(--success); }
-.status-failed { background: color-mix(in srgb, var(--danger) 15%, transparent); color: var(--danger); }
-
-.status-dot {
-  width: 6px; height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-.status-downloading .status-dot { animation: pulse 1.2s ease-in-out infinite; }
-
-@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
-
-.row-actions { display: flex; gap: 4px; justify-content: flex-end; }
-
-.icon-btn {
-  width: 30px; height: 30px;
-  display: grid; place-items: center;
-  border: none; background: transparent;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--surface-2);
   color: var(--muted);
-  border-radius: 6px;
+}
+.chip.downloading, .chip.active { background: var(--accent-soft); color: var(--accent); }
+.chip.seeding { background: rgba(184, 110, 0, 0.12); color: var(--warning); }
+.chip.completed { background: rgba(28, 124, 69, 0.12); color: var(--success); }
+.chip.failed, .chip.error { background: rgba(197, 54, 54, 0.1); color: var(--danger); }
+.chip.paused, .chip.idle { background: #f3eee4; color: #8a6230; }
+.eta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ops { display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
+.finish {
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: white;
+  font-size: 13px;
+  font-weight: 650;
   cursor: pointer;
-  transition: background 0.15s, color 0.15s;
 }
-
-.icon-btn:hover { background: var(--surface-hover); color: var(--fg); }
-.icon-btn.danger:hover { background: color-mix(in srgb, var(--danger) 15%, transparent); color: var(--danger); }
-.icon-btn svg { width: 16px; height: 16px; }
-
+.finish:hover { background: var(--accent-hover); }
+.finish:disabled { opacity: 0.6; cursor: wait; }
+.icon {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.icon svg { width: 16px; height: 16px; }
+.icon:hover { background: var(--surface-hover); color: var(--fg); }
+.icon.danger:hover { background: rgba(197, 54, 54, 0.1); color: var(--danger); }
 .empty {
-  text-align: center;
-  padding: 80px 24px;
+  min-height: 320px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: 14px;
   color: var(--muted);
 }
+.empty-mark {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 20px;
+  margin-bottom: 12px;
+}
+.empty p { margin: 0; color: var(--fg); font-weight: 600; }
+.empty span { margin-top: 4px; font-size: 13px; }
 
-.empty svg { width: 48px; height: 48px; margin-bottom: 16px; opacity: 0.4; }
-.empty p { font-size: 14px; }
+@media (max-width: 980px) {
+  .head { display: none; }
+  .row {
+    grid-template-columns: 28px 1fr;
+    grid-template-areas: "check identity" "check progress" "check status" "check ops";
+    padding: 8px 12px;
+  }
+  .eta { display: none; }
+  .ops { grid-area: ops; justify-content: flex-start; }
+}
 </style>

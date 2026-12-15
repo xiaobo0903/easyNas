@@ -296,7 +296,7 @@ function formatDate(timestamp) {
         :key="item.path"
         class="file-item"
         :class="{ selected: selectedKeys.includes(item.path) }"
-        @click="toggleSelect(item)"
+        @click.stop="toggleSelect(item)"
         @contextmenu="handleContextMenu($event, item)"
         @dblclick="item.isDir && navigateTo(item.path)"
       >
@@ -366,7 +366,8 @@ function formatDate(timestamp) {
 
 <style scoped>
 .files-page {
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--surface);

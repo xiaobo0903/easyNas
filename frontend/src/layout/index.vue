@@ -1,55 +1,79 @@
 <script setup>
-import { ref, computed, h } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { NLayout, NLayoutSider, NLayoutHeader, NLayoutContent, NMenu, NIcon, NButton } from 'naive-ui'
 import { useAuthStore } from '../stores/auth'
 import { useTaskStore } from '../stores/tasks'
-import {
-  DownloadOutline,
-  CheckmarkCircleOutline,
-  SettingsOutline,
-  FolderOutline,
-  ShareOutline,
-  LogOutOutline,
-  KeyOutline
-} from '@vicons/ionicons5'
+import { versionAPI } from '../api'
 
 const router = useRouter()
 const route = useRoute()
 const auth = useAuthStore()
 const store = useTaskStore()
+const appVersion = ref('')
 
-const collapsed = ref(false)
-
-const menuOptions = [
-  { label: '下载任务', key: '/downloads', icon: () => h(NIcon, null, { default: () => h(DownloadOutline) }) },
-  { label: '已下载任务', key: '/completed', icon: () => h(NIcon, null, { default: () => h(CheckmarkCircleOutline) }) },
-  { label: '任务设置', key: '/settings', icon: () => h(NIcon, null, { default: () => h(SettingsOutline) }) },
-  { label: '文件管理', key: '/files', icon: () => h(NIcon, null, { default: () => h(FolderOutline) }) },
-  { label: '共享设置', key: '/share', icon: () => h(NIcon, null, { default: () => h(ShareOutline) }) },
-  { label: '修改密码', key: '/change-password', icon: () => h(NIcon, null, { default: () => h(KeyOutline) }) }
+const nav = [
+  { label: '下载任务', path: '/downloads', icon: 'down' },
+  { label: '已完成', path: '/completed', icon: 'done' },
+  { label: '文件', path: '/files', icon: 'files' },
+  { label: '共享', path: '/share', icon: 'share' },
+  { label: '设置', path: '/settings', icon: 'settings' },
+  { label: '密码', path: '/change-password', icon: 'key' },
+  { label: '关于', path: '/about', icon: 'info' },
 ]
 
-const activeKey = computed(() => route.path)
-const pageTitle = computed(() => route.meta.title || 'easyNas')
+const pageTitle = computed(() => route.meta.title || 'EasyNAS')
+const activeCount = computed(() => store.activeTasks.length)
+const seedingCount = computed(() => store.seedingTasks.length)
+const completedCount = computed(() => store.completedTasks.length)
+
+const downSpeed = computed(() => store.tasks.reduce((sum, t) => sum + (Number(t.speed) || 0), 0))
+const upSpeed = computed(() => store.tasks.reduce((sum, t) => sum + (Number(t.uploadSpeed) || 0), 0))
+
+const uploadCap = computed(() => Number(store.bandwidth.uploadLimit) || 0)
+const downloadCap = computed(() => Number(store.bandwidth.downloadLimit) || 0)
+
+function formatCap(bytes) {
+  if (!bytes) return ''
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s']
+  let i = 0
+  let n = bytes
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024
+    i++
+  }
+  return `${n.toFixed(n >= 10 || i === 0 ? 0 : 1)} ${units[i]}`
+}
+
+function formatSpeed(bytes) {
+  if (!bytes) return '0 B/s'
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s']
+  let i = 0
+  let n = bytes
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024
+    i++
+  }
+  return `${n.toFixed(n >= 10 || i === 0 ? 0 : 1)} ${units[i]}`
+}
 
 let pollInterval = null
-
-import { onMounted, onUnmounted } from 'vue'
-
 onMounted(() => {
   store.fetchTasks()
   store.fetchSettings()
-  pollInterval = setInterval(() => store.fetchTasks(), 3000)
+  store.fetchBandwidth()
+  versionAPI.get()
+    .then(res => { appVersion.value = res.data.version })
+    .catch(() => { /* version is optional */ })
+  pollInterval = setInterval(() => {
+    store.fetchTasks()
+    store.fetchBandwidth()
+  }, 2000)
 })
-
 onUnmounted(() => {
   if (pollInterval) clearInterval(pollInterval)
 })
 
-function handleMenuUpdate(key) {
-  router.push(key)
-}
+router.afterEach(() => store.clearSelection())
 
 async function handleLogout() {
   await auth.logout()
@@ -58,308 +82,265 @@ async function handleLogout() {
 </script>
 
 <template>
-  <NLayout has-sider style="height: 100vh;">
-    <!-- Sidebar -->
-    <NLayoutSider
-      bordered
-      :width="170"
-      :collapsed-width="12"
-      :collapsed="collapsed"
-      show-trigger
-      @collapse="collapsed = true"
-      @expand="collapsed = false"
-    >
-      <div class="sidebar-logo">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 28px; height: 28px;">
-          <rect x="2" y="2" width="20" height="8" rx="2" ry="2"/>
-          <rect x="2" y="14" width="20" height="8" rx="2" ry="2"/>
-          <line x1="6" y1="6" x2="6.01" y2="6"/>
-          <line x1="6" y1="18" x2="6.01" y2="18"/>
-        </svg>
-        <span v-if="!collapsed" class="logo-text">easyNas</span>
+  <div class="shell">
+    <aside class="sider">
+      <div class="brand">
+        <span class="mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <rect x="3" y="3" width="18" height="7" rx="1.5"/>
+            <rect x="3" y="14" width="18" height="7" rx="1.5"/>
+            <path d="M7 6.5h.01M7 17.5h.01" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <span>
+          <strong>EasyNAS</strong>
+          <em>家庭存储</em>
+        </span>
       </div>
 
-      <NMenu
-        :value="activeKey"
-        :options="menuOptions"
-        @update:value="handleMenuUpdate"
-      />
-    </NLayoutSider>
+      <nav class="nav">
+        <router-link
+          v-for="item in nav"
+          :key="item.path"
+          :to="item.path"
+          class="nav-item"
+          :class="{ active: route.path === item.path }"
+        >
+          <svg v-if="item.icon === 'down'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M12 4v11"/><path d="M7 11l5 5 5-5"/><path d="M5 20h14"/>
+          </svg>
+          <svg v-else-if="item.icon === 'done'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="12" cy="12" r="8"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>
+          </svg>
+          <svg v-else-if="item.icon === 'files'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M4 7.5A2.5 2.5 0 0 1 6.5 5H10l2 2h5.5A2.5 2.5 0 0 1 20 9.5v7A2.5 2.5 0 0 1 17.5 19h-11A2.5 2.5 0 0 1 4 16.5v-9z"/>
+          </svg>
+          <svg v-else-if="item.icon === 'share'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="6" cy="12" r="2.2"/><circle cx="17" cy="6.5" r="2.2"/><circle cx="17" cy="17.5" r="2.2"/>
+            <path d="M8 11.2l7-3.6M8 12.8l7 3.6"/>
+          </svg>
+          <svg v-else-if="item.icon === 'settings'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="12" cy="12" r="3"/><path d="M12 3.5v2.2M12 18.3v2.2M3.5 12h2.2M18.3 12h2.2M6 6l1.6 1.6M16.4 16.4L18 18M18 6l-1.6 1.6M7.6 16.4L6 18"/>
+          </svg>
+          <svg v-else-if="item.icon === 'info'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5" stroke-linecap="round"/>
+            <circle cx="12" cy="7.8" r="1" fill="currentColor" stroke="none"/>
+          </svg>
+          <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="8" cy="15" r="3.2"/><path d="M11 15h8.5v-2.2a2 2 0 0 0-2-2H14"/><path d="M17.5 10.8V9"/>
+          </svg>
+          <span>{{ item.label }}</span>
+          <em v-if="item.path === '/downloads' && activeCount" class="badge" :class="{ warn: seedingCount }">{{ activeCount }}</em>
+          <em v-else-if="item.path === '/completed' && completedCount" class="badge quiet">{{ completedCount }}</em>
+        </router-link>
+      </nav>
 
-    <!-- Main Content Area -->
-    <NLayout>
-      <!-- Header -->
-      <NLayoutHeader bordered>
-        <div class="header-content">
-          <span class="header-title">{{ pageTitle }}</span>
-          <div class="header-actions">
-          Exit
-            <NIcon size="30" style="cursor: pointer;" @click="handleLogout">
-              <LogOutOutline />
-            </NIcon>
-          </div>
+      <div class="sider-foot">
+        <span class="who">admin</span>
+        <span class="ver" v-if="appVersion">v{{ appVersion }}</span>
+        <button type="button" @click="handleLogout">退出</button>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div>
+          <h1>{{ pageTitle }}</h1>
+          <p v-if="seedingCount">{{ seedingCount }} 个任务仍在做种，点「完成」后即可使用</p>
         </div>
-      </NLayoutHeader>
-
-      <!-- Page Content -->
-      <NLayoutContent content-style="padding: 16px 24px; background: var(--bg);">
+        <div class="meters">
+          <span :title="downloadCap ? `当前限速 ${formatCap(downloadCap)}` : '下载不限速'">
+            <i class="down"></i>下载 {{ formatSpeed(downSpeed) }}
+            <em v-if="downloadCap" class="cap">{{ formatCap(downloadCap) }}</em>
+          </span>
+          <span :title="uploadCap ? `当前限速 ${formatCap(uploadCap)}` : '上传不限速'">
+            <i class="up"></i>上传 {{ formatSpeed(upSpeed) }}
+            <em v-if="uploadCap" class="cap">{{ formatCap(uploadCap) }}</em>
+          </span>
+        </div>
+      </header>
+      <main class="stage">
         <router-view />
-      </NLayoutContent>
-    </NLayout>
-  </NLayout>
+      </main>
+    </div>
+  </div>
 </template>
 
-<style>
-/* Theme Variables */
-:root {
-  --bg: #f5f5f7;
-  --surface: #ffffff;
-  --surface-hover: #e8e8ec;
-  --fg: #1d1d1f;
-  --muted: #6e6e73;
-  --border: #d2d2d7;
-  --accent: #0071e3;
-  --accent-hover: #0077ed;
-  --success: #34c759;
-  --warning: #ff9f0a;
-  --danger: #ff3b30;
-  --radius: 8px;
-}
-
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
-}
-</style>
-
 <style scoped>
-.sidebar-logo {
-  height: 60px;
+.shell {
+  height: 100vh;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  border-bottom: 1px solid var(--border);
-  color: var(--accent);
-}
-
-.logo-text {
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: -0.5px;
-}
-
-.user-section {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  padding: 16px;
-  border-top: 1px solid var(--border);
-}
-
-.user-info {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  cursor: pointer;
-}
-
-.user-name {
-  font-size: 14px;
+  background:
+    radial-gradient(900px 420px at 100% -10%, rgba(14, 124, 102, 0.08), transparent 60%),
+    var(--bg);
   color: var(--fg);
 }
 
-.header-content {
-  height: 60px;
+.sider {
+  width: 228px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: linear-gradient(180deg, var(--ink) 0%, #0e1a24 100%);
+  color: var(--ink-text);
+  padding: 18px 12px 14px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 10px 18px;
+}
+.mark {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: #1e8f78;
+  color: white;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.16);
+}
+.mark svg { width: 20px; height: 20px; }
+.brand strong {
+  display: block;
+  font-size: 15px;
+  letter-spacing: 0.02em;
+}
+.brand em {
+  display: block;
+  margin-top: 1px;
+  font-style: normal;
+  font-size: 11px;
+  color: var(--ink-muted);
+  letter-spacing: 0.12em;
+}
+
+.nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 9px;
+  color: #c5d2de;
+  text-decoration: none;
+  font-size: 13.5px;
+}
+.nav-item svg { width: 17px; height: 17px; flex-shrink: 0; opacity: 0.85; }
+.nav-item:hover { background: rgba(255,255,255,0.05); color: white; }
+.nav-item.active {
+  background: rgba(30, 143, 120, 0.22);
+  color: white;
+  box-shadow: inset 0 0 0 1px rgba(94, 201, 176, 0.28);
+}
+.badge {
+  margin-left: auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: #1e8f78;
+  color: white;
+  font-style: normal;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.badge.warn { background: #c4842a; }
+.badge.quiet { background: rgba(255,255,255,0.12); }
+
+.sider-foot {
+  margin-top: auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 24px;
+  padding: 12px 10px 2px;
+  border-top: 1px solid var(--ink-line);
+  color: var(--ink-muted);
+  font-size: 12px;
 }
-
-.header-title {
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--fg);
-}
-
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.user-name-header {
-  font-size: 14px;
-  color: var(--fg);
-  margin-right: 8px;
-}
-
-/* Password Change Overlay */
-.password-overlay {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: rgba(0, 0, 0, 0.85);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 9999;
-}
-
-.password-overlay-content {
-  background: var(--surface);
-  border-radius: 16px;
-  padding: 48px;
-  max-width: 400px;
-  width: 100%;
-  text-align: center;
-}
-
-.overlay-icon {
-  width: 72px;
-  height: 72px;
-  margin: 0 auto 24px;
-  background: linear-gradient(135deg, var(--accent) 0%, #6366f1 100%);
-  border-radius: 20px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.overlay-icon svg {
-  width: 36px;
-  height: 36px;
-  color: white;
-}
-
-.password-overlay-content h2 {
-  font-size: 24px;
-  font-weight: 600;
-  color: var(--fg);
-  margin: 0 0 8px;
-}
-
-.password-overlay-content p {
-  font-size: 14px;
-  color: var(--muted);
-  margin: 0 0 32px;
-}
-
-.change-form {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.form-group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  text-align: left;
-}
-
-.form-group label {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--fg);
-}
-
-.form-input {
-  width: 100%;
-  padding: 12px 16px;
-  border: 2px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg);
-  color: var(--fg);
-  font-size: 15px;
-  box-sizing: border-box;
-  transition: border-color 0.2s;
-}
-
-.form-input:focus {
-  outline: none;
-  border-color: var(--accent);
-}
-
-.error-message {
-  color: var(--danger);
-  font-size: 13px;
-  text-align: center;
-  padding: 10px;
-  background: color-mix(in srgb, var(--danger) 10%, transparent);
-  border-radius: 8px;
-}
-
-.btn {
-  width: 100%;
-  padding: 14px;
-  border: none;
-  border-radius: 10px;
-  font-size: 15px;
-  font-weight: 600;
+.sider-foot button {
+  border: 0;
+  background: transparent;
+  color: #d5e0ea;
   cursor: pointer;
-  transition: all 0.2s;
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+.sider-foot button:hover { background: rgba(255,255,255,0.06); }
+.ver {
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+  margin-right: 6px;
 }
 
-.btn-primary {
-  background: linear-gradient(135deg, var(--accent) 0%, #6366f1 100%);
-  color: white;
-}
-
-.btn-primary:hover:not(:disabled) {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 25px rgba(99, 102, 241, 0.4);
-}
-
-.btn-primary:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-/* Change Password Form */
-.change-password-form {
+.main {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
+}
+.topbar {
+  height: 72px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 28px;
+  border-bottom: 1px solid rgba(19, 32, 44, 0.06);
+}
+.topbar h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 640;
+  letter-spacing: -0.02em;
+}
+.topbar p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--warning);
+}
+.meters {
+  display: flex;
   gap: 16px;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  color: var(--muted);
+}
+.meters span { display: flex; align-items: center; gap: 7px; }
+.meters i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.meters .down { background: var(--accent); }
+.meters .up { background: #c4842a; }
+.cap {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--warning);
+  background: rgba(184, 110, 0, 0.1);
+  border-radius: 4px;
+  padding: 1px 5px;
 }
 
-/* Menu item spacing */
-:deep(.n-menu) {
-  padding: 8px;
-}
-
-:deep(.n-menu-item-content) {
-  padding-left: 12px !important;
-  padding-right: 12px !important;
-  gap: 4px !important;
-  justify-content: flex-start !important;
-}
-
-:deep(.n-menu-item-content__icon) {
-  margin-right: 0 !important;
-  flex-shrink: 0;
-}
-
-:deep(.n-menu-item-content__main) {
-  flex-direction: row !important;
-  justify-content: flex-start !important;
-}
-
-:deep(.n-menu-item-content__text) {
-  font-size: 14px;
-  text-align: left !important;
-  margin-left: 0 !important;
-}
-
-:deep(.n-menu-item-content__extra) {
-  display: none;
-}
-
-:deep(.n-menu-item-content::after) {
-  display: none;
+.stage {
+  flex: 1;
+  min-height: 0;
+  padding: 18px 28px 24px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 </style>

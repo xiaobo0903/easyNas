@@ -1,6 +1,6 @@
 <script setup>
-import { ref } from 'vue'
-import { NButton, NSpace, NCheckbox, useMessage } from 'naive-ui'
+import { computed, ref } from 'vue'
+import { useMessage } from 'naive-ui'
 import { useTaskStore } from '../../stores/tasks'
 import TaskTable from '../../components/TaskTable.vue'
 import AddTaskModal from '../../components/AddTaskModal.vue'
@@ -11,51 +11,63 @@ const message = useMessage()
 const showModal = ref(false)
 const bulkDeleteDialogRef = ref(null)
 
+const selectedHere = computed(() =>
+  store.activeTasks.filter(t => store.selectedIds.has(t.id))
+)
+const canFinish = computed(() => selectedHere.value.some(t =>
+  t.status === 'seeding' || (['bt', 'magnet'].includes(t.type) && (t.progress || 0) >= 100)
+))
+
 async function handleBulkDelete() {
-  if (store.selectedIds.size === 0) return
-  const count = store.selectedIds.size
+  if (selectedHere.value.length === 0) return
   if (!store.settings.deleteConfirm) {
     store.bulkRemove()
     return
   }
-  const result = await bulkDeleteDialogRef.value.show(`确定要删除选中的 ${count} 个任务吗？`)
-  if (result.confirmed) {
-    if (result.dontAskAgain) {
-      store.updateSettings({ deleteConfirm: false })
+  const result = await bulkDeleteDialogRef.value.show(`确定要删除选中的 ${selectedHere.value.length} 个任务吗？`)
+  if (!result.confirmed) return
+  if (result.dontAskAgain) store.updateSettings({ deleteConfirm: false })
+  store.bulkRemove()
+}
+
+async function handleBulkFinish() {
+  const targets = selectedHere.value.filter(t =>
+    t.status === 'seeding' || (['bt', 'magnet'].includes(t.type) && (t.progress || 0) >= 100)
+  )
+  if (!targets.length) return
+  let failed = 0
+  for (const task of targets) {
+    try {
+      await store.finishTask(task.id)
+    } catch (e) {
+      failed++
     }
-    store.bulkRemove()
   }
+  store.clearSelection()
+  if (failed) message.error(`${failed} 个任务未能停止做种`)
+  else message.success('已停止做种，文件可以使用')
 }
 </script>
 
 <template>
-  <div class="downloads-page">
-    <!-- Toolbar -->
+  <div class="page">
     <div class="toolbar">
-      <div class="toolbar-left">
-        <div class="toolbar-select">
-          <NCheckbox
-            :checked="store.selectedIds.size === store.activeTasks.length && store.activeTasks.length > 0"
-            @update:checked="(checked) => checked ? store.selectAll() : store.clearSelection()"
-          />
-          <span>全选</span>
-        </div>
-        <NSpace>
-          <NButton size="small" @click="store.bulkPause" :disabled="store.selectedIds.size === 0">暂停</NButton>
-          <NButton size="small" @click="store.bulkResume" :disabled="store.selectedIds.size === 0">开始</NButton>
-          <NButton size="small" type="error" @click="handleBulkDelete" :disabled="store.selectedIds.size === 0">删除</NButton>
-        </NSpace>
+      <div class="group">
+        <span class="count">{{ store.activeTasks.length }} 个任务</span>
+        <button type="button" :disabled="!selectedHere.length" @click="store.bulkPause">暂停</button>
+        <button type="button" :disabled="!selectedHere.length" @click="store.bulkResume">继续</button>
+        <button type="button" class="accent" :disabled="!canFinish" @click="handleBulkFinish">完成</button>
+        <button type="button" class="danger" :disabled="!selectedHere.length" @click="handleBulkDelete">删除</button>
       </div>
-      <NButton type="primary" @click="showModal = true">新增任务</NButton>
+      <button type="button" class="primary" @click="showModal = true">新增任务</button>
     </div>
 
-    <!-- Task Table -->
-    <TaskTable :tasks="store.activeTasks" :show-completed-actions="false" />
+    <TaskTable
+      :tasks="store.activeTasks"
+      @finish-error="(text) => message.error(text)"
+    />
 
-    <!-- Add Task Modal -->
     <AddTaskModal v-if="showModal" @close="showModal = false" @added="store.fetchTasks" />
-
-    <!-- Bulk Delete Dialog -->
     <ConfirmDialog
       ref="bulkDeleteDialogRef"
       title="确认删除"
@@ -67,34 +79,35 @@ async function handleBulkDelete() {
 </template>
 
 <style scoped>
-.downloads-page {
-  height: 100%;
+.page {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  gap: 14px;
 }
-
-.toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 16px 24px;
-  background: var(--surface);
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0; }
+.group { display: flex; align-items: center; gap: 8px; }
+.count { font-size: 13px; color: var(--muted); margin-right: 6px; font-variant-numeric: tabular-nums; }
+button {
+  height: 34px;
+  padding: 0 14px;
   border-radius: 8px;
-  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 13px;
+  cursor: pointer;
 }
-
-.toolbar-left {
-  display: flex;
-  align-items: center;
-  gap: 16px;
+button:hover:not(:disabled) { border-color: #b7c5d1; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+.primary, .accent {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+  font-weight: 650;
 }
-
-.toolbar-select {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--muted);
-  font-size: 14px;
-}
+.primary:hover:not(:disabled), .accent:hover:not(:disabled) { background: var(--accent-hover); }
+.danger { color: var(--danger); }
+.danger:hover:not(:disabled) { background: rgba(197, 54, 54, 0.06); border-color: #e7b4b4; }
 </style>

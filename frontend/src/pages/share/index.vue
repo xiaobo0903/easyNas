@@ -114,7 +114,7 @@ async function saveShareSettings() {
       </div>
 
       <div v-if="!shareStatus.installed" class="warning-text">
-        Samba 未安装，请在终端运行：brew install samba
+        Samba 未安装。Linux 可用 apt/yum 安装 samba，macOS 可用 brew install samba。
       </div>
     </NCard>
 
@@ -186,8 +186,12 @@ async function saveShareSettings() {
 
 <style scoped>
 .share-page {
-  padding: 24px;
-  max-width: 700px;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow: auto;
+  padding: 4px 0 24px;
+  max-width: 960px;
   margin: 0 auto;
 }
 

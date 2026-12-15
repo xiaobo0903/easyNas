@@ -29,7 +29,7 @@ const routes = [
         path: 'completed',
         name: 'Completed',
         component: () => import('../pages/completed/index.vue'),
-        meta: { title: '已下载任务', requiresAuth: true }
+        meta: { title: '已完成', requiresAuth: true }
       },
       {
         path: 'settings',
@@ -54,6 +54,12 @@ const routes = [
         name: 'ChangePassword',
         component: () => import('../pages/change-password/index.vue'),
         meta: { title: '修改密码', requiresAuth: true }
+      },
+      {
+        path: 'about',
+        name: 'About',
+        component: () => import('../pages/about/index.vue'),
+        meta: { title: '关于', requiresAuth: true }
       }
     ]
   },

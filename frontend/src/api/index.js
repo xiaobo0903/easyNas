@@ -38,6 +38,7 @@ export const taskAPI = {
   add: (data) => api.post('/tasks', data),
   pause: (id) => api.post(`/tasks/${id}/pause`),
   resume: (id) => api.post(`/tasks/${id}/resume`),
+  finish: (id) => api.post(`/tasks/${id}/finish`),
   remove: (id, deleteFiles = false) => api.delete(`/tasks/${id}?deleteFiles=${deleteFiles}`),
   pauseAll: () => api.post('/tasks/pause-all'),
   resumeAll: () => api.post('/tasks/resume-all'),
@@ -63,8 +64,16 @@ export const statsAPI = {
   get: () => api.get('/stats'),
 }
 
+export const bandwidthAPI = {
+  get: () => api.get('/bandwidth'),
+}
+
 export const healthAPI = {
   check: () => api.get('/health'),
+}
+
+export const versionAPI = {
+  get: () => api.get('/version'),
 }
 
 export const shareAPI = {

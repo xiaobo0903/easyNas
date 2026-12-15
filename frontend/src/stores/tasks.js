@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import { taskAPI, settingsAPI } from '../api'
+import { taskAPI, settingsAPI, bandwidthAPI } from '../api'
 
 export const useTaskStore = defineStore('tasks', () => {
   const tasks = ref([])
@@ -12,6 +12,9 @@ export const useTaskStore = defineStore('tasks', () => {
     deleteConfirm: true,
     deleteWithFiles: true,
     savePath: 'downloads',
+    uploadLimit: 0,
+    downloadSchedules: [],
+    autoFinish: true,
   })
 
   // 本地待保存的设置（未点击保存按钮前）
@@ -20,6 +23,9 @@ export const useTaskStore = defineStore('tasks', () => {
     deleteConfirm: true,
     deleteWithFiles: true,
     savePath: 'downloads',
+    uploadLimit: 0,
+    downloadSchedules: [],
+    autoFinish: true,
   })
 
   // 是否有待保存的修改
@@ -30,6 +36,7 @@ export const useTaskStore = defineStore('tasks', () => {
   const activeTasks = computed(() => tasks.value.filter(t => t.status !== 'completed' && t.status !== 'failed'))
   const completedTasks = computed(() => tasks.value.filter(t => t.status === 'completed' || t.status === 'failed'))
   const failedTasks = computed(() => tasks.value.filter(t => t.status === 'failed'))
+  const seedingTasks = computed(() => tasks.value.filter(t => t.status === 'seeding'))
 
   async function fetchSettings() {
     try {
@@ -62,6 +69,24 @@ export const useTaskStore = defineStore('tasks', () => {
     }
   }
 
+  // 当前生效的限速状态（后端按时间窗口计算）
+  const bandwidth = ref({
+    downloadLimit: 0,
+    uploadLimit: 0,
+    schedules: [],
+    activeSchedules: [],
+    limitedNow: false,
+  })
+
+  async function fetchBandwidth() {
+    try {
+      const res = await bandwidthAPI.get()
+      bandwidth.value = res.data
+    } catch (e) {
+      // 轮询失败保持上一次的值即可
+    }
+  }
+
   // 重置待保存的设置
   function resetPendingSettings() {
     pendingSettings.value = { ...settings.value }
@@ -78,17 +103,22 @@ export const useTaskStore = defineStore('tasks', () => {
     }
   }
 
+  let listEpoch = 0
+
   async function fetchTasks() {
+    const epoch = ++listEpoch
     loading.value = true
     error.value = null
     try {
       const res = await taskAPI.list()
+      // Ignore a response that started before a newer add or refresh.
+      if (epoch !== listEpoch) return
       tasks.value = res.data.tasks || []
     } catch (e) {
       error.value = e.message
       console.error('Failed to fetch tasks:', e)
     } finally {
-      loading.value = false
+      if (epoch === listEpoch) loading.value = false
     }
   }
 
@@ -97,6 +127,7 @@ export const useTaskStore = defineStore('tasks', () => {
     error.value = null
     try {
       const res = await taskAPI.add({ url, name, savePath })
+      listEpoch++
       tasks.value.push(res.data)
       return res.data
     } catch (e) {
@@ -108,31 +139,40 @@ export const useTaskStore = defineStore('tasks', () => {
   }
 
   async function pauseTask(id) {
-    // Immediately update UI
     const task = tasks.value.find(t => t.id === id)
+    const previous = task?.status
     if (task) task.status = 'paused'
-    // Then process in background
     try {
       await taskAPI.pause(id)
     } catch (e) {
-      // Revert on error
-      if (task) task.status = 'active'
+      if (task && previous) task.status = previous
       console.error('Failed to pause task:', e)
     }
   }
 
   async function resumeTask(id) {
-    // Immediately update UI
     const task = tasks.value.find(t => t.id === id)
-    if (task) task.status = 'active'
-    // Then process in background
+    const previous = task?.status
+    if (task) task.status = task.progress >= 100 ? 'seeding' : 'downloading'
     try {
       await taskAPI.resume(id)
     } catch (e) {
-      // Revert on error
-      if (task) task.status = 'paused'
+      if (task && previous) task.status = previous
       console.error('Failed to resume task:', e)
     }
+  }
+
+  async function finishTask(id) {
+    const res = await taskAPI.finish(id)
+    const updated = res.data?.task
+    if (updated) {
+      const index = tasks.value.findIndex(t => t.id === id)
+      if (index >= 0) tasks.value[index] = updated
+      else tasks.value.push(updated)
+    } else {
+      await fetchTasks()
+    }
+    return res.data
   }
 
   async function removeTask(id) {
@@ -140,7 +180,7 @@ export const useTaskStore = defineStore('tasks', () => {
     const taskIndex = tasks.value.findIndex(t => t.id === id)
     const removedTask = taskIndex >= 0 ? tasks.value[taskIndex] : null
     tasks.value = tasks.value.filter(t => t.id !== id)
-    selectedIds.value.delete(id)
+    selectedIds.value = new Set([...selectedIds.value].filter(x => x !== id))
     // Then process in background
     try {
       await taskAPI.remove(id, settings.value.deleteWithFiles)
@@ -154,11 +194,10 @@ export const useTaskStore = defineStore('tasks', () => {
   }
 
   async function pauseAll() {
-    // Immediately update UI
     const originalStatuses = {}
     tasks.value.forEach(t => {
-      if (t.status === 'active') {
-        originalStatuses[t.id] = 'active'
+      if (['active', 'downloading', 'seeding', 'idle'].includes(t.status)) {
+        originalStatuses[t.id] = t.status
         t.status = 'paused'
       }
     })
@@ -181,7 +220,7 @@ export const useTaskStore = defineStore('tasks', () => {
     tasks.value.forEach(t => {
       if (t.status === 'paused') {
         originalStatuses[t.id] = 'paused'
-        t.status = 'active'
+        t.status = 'downloading'
       }
     })
     // Then process in background
@@ -198,24 +237,19 @@ export const useTaskStore = defineStore('tasks', () => {
   }
 
   function toggleSelect(id) {
-    if (selectedIds.value.has(id)) {
-      selectedIds.value.delete(id)
-    } else {
-      selectedIds.value.add(id)
-    }
+    const next = new Set(selectedIds.value)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    selectedIds.value = next
   }
 
   function selectAll(taskList = null) {
     const list = taskList || tasks.value
-    list.forEach(t => selectedIds.value.add(t.id))
+    selectedIds.value = new Set(list.map(t => t.id))
   }
 
   function clearSelection() {
-    selectedIds.value.clear()
-  }
-
-  function clearSelection() {
-    selectedIds.value.clear()
+    selectedIds.value = new Set()
   }
 
   async function bulkPause() {
@@ -224,7 +258,7 @@ export const useTaskStore = defineStore('tasks', () => {
     const pausedTasks = []
     selected.forEach(id => {
       const task = tasks.value.find(t => t.id === id)
-      if (task && (task.status === 'active' || task.status === 'downloading')) {
+      if (task && ['active', 'downloading', 'seeding', 'idle'].includes(task.status)) {
         pausedTasks.push({ id, originalStatus: task.status })
         task.status = 'paused'
       }
@@ -253,7 +287,7 @@ export const useTaskStore = defineStore('tasks', () => {
       const task = tasks.value.find(t => t.id === id)
       if (task && task.status === 'paused') {
         resumedTasks.push({ id, originalStatus: 'paused' })
-        task.status = 'active'
+        task.status = 'downloading'
       }
     })
     clearSelection()
@@ -320,11 +354,13 @@ export const useTaskStore = defineStore('tasks', () => {
     settings,
     pendingSettings,
     hasPendingChanges,
+    bandwidth,
     activeTasks,
     completedTasks,
-    failedTasks,
+    seedingTasks,
     fetchTasks,
     fetchSettings,
+    fetchBandwidth,
     initPendingSettings,
     updatePendingSettings,
     saveSettings,
@@ -333,6 +369,7 @@ export const useTaskStore = defineStore('tasks', () => {
     addTask,
     pauseTask,
     resumeTask,
+    finishTask,
     removeTask,
     pauseAll,
     resumeAll,

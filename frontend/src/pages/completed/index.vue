@@ -1,87 +1,62 @@
 <script setup>
-import { ref } from 'vue'
-import { NButton, NSpace, NCheckbox } from 'naive-ui'
+import { computed, ref } from 'vue'
 import { useTaskStore } from '../../stores/tasks'
 import TaskTable from '../../components/TaskTable.vue'
 import ConfirmDialog from '../../components/ConfirmDialog.vue'
 
 const store = useTaskStore()
 const bulkDeleteDialogRef = ref(null)
+const selectedHere = computed(() => store.completedTasks.filter(t => store.selectedIds.has(t.id)))
 
 async function handleBulkDelete() {
-  if (store.selectedIds.size === 0) return
-  const count = store.selectedIds.size
+  if (!selectedHere.value.length) return
   if (!store.settings.deleteConfirm) {
     store.bulkRemove()
     return
   }
-  const result = await bulkDeleteDialogRef.value.show(`确定要删除选中的 ${count} 个任务吗？`)
-  if (result.confirmed) {
-    if (result.dontAskAgain) {
-      store.updateSettings({ deleteConfirm: false })
-    }
-    store.bulkRemove()
-  }
-}
-
-function handleClearCompleted() {
-  store.clearCompletedTasks()
+  const result = await bulkDeleteDialogRef.value.show(`确定要删除选中的 ${selectedHere.value.length} 个任务吗？`)
+  if (!result.confirmed) return
+  if (result.dontAskAgain) store.updateSettings({ deleteConfirm: false })
+  store.bulkRemove()
 }
 </script>
 
 <template>
-  <div class="completed-page">
-    <!-- Toolbar -->
+  <div class="page">
     <div class="toolbar">
-      <div class="toolbar-left">
-        <div class="toolbar-select">
-          <NCheckbox
-            :checked="store.selectedIds.size === store.completedTasks.length && store.completedTasks.length > 0"
-            @update:checked="(checked) => checked ? store.selectAll() : store.clearSelection()"
-          />
-          <span>全选</span>
-        </div>
-        <NSpace>
-          <NButton size="small" type="error" @click="handleBulkDelete" :disabled="store.selectedIds.size === 0">删除</NButton>
-        </NSpace>
-      </div>
-      <NButton type="warning" @click="handleClearCompleted">清除记录</NButton>
+      <button type="button" class="danger" :disabled="!selectedHere.length" @click="handleBulkDelete">删除</button>
+      <button type="button" @click="store.clearCompletedTasks">清除已完成记录</button>
     </div>
-
-    <!-- Task Table -->
     <TaskTable :tasks="store.completedTasks" :show-completed-actions="true" />
+    <ConfirmDialog
+      ref="bulkDeleteDialogRef"
+      title="确认删除"
+      confirm-text="删除"
+      cancel-text="取消"
+      :show-dont-ask-again="true"
+    />
   </div>
 </template>
 
 <style scoped>
-.completed-page {
-  height: 100%;
+.page {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  gap: 14px;
 }
-
-.toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 16px 24px;
-  background: var(--surface);
+.toolbar { display: flex; justify-content: space-between; flex-shrink: 0; }
+button {
+  height: 34px;
+  padding: 0 14px;
   border-radius: 8px;
-  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 13px;
+  cursor: pointer;
 }
-
-.toolbar-left {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-
-.toolbar-select {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--muted);
-  font-size: 14px;
-}
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+.danger { color: var(--danger); }
 </style>

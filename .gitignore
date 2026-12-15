@@ -1,4 +1,4 @@
-/.claude
+.claude
 /.env.example
 /.venv
 /backend-py/.venv
@@ -9,3 +9,11 @@
 /temp
 tasks.json
 dht.dat
+
+# 运行时数据（含管理员密码哈希、SMB 密码、任务记录），不入库
+/data/settings.json
+/data/smb.conf
+/data/jwt.secret
+
+# macOS
+.DS_Store

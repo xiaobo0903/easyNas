@@ -39,6 +39,11 @@ Thumbs.db
 *.swp
 *.swo
 
+# Runtime data (may contain credentials and task history)
+/data
+/downloads
+/temp
+
 # Design
 design/
 

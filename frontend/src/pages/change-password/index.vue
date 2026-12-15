@@ -95,8 +95,12 @@ async function handleSubmit() {
 
 <style scoped>
 .change-password-page {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow: auto;
   padding: 24px;
-  max-width: 500px;
+  max-width: 560px;
   margin: 0 auto;
 }
 

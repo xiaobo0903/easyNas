@@ -16,6 +16,7 @@ import re
 import hashlib
 import secrets
 import shutil
+import datetime
 from dataclasses import dataclass, field
 from typing import Optional, Dict, List
 from enum import Enum
@@ -24,8 +25,30 @@ import jwt
 from flask import Flask, jsonify, request, send_file, g
 from flask_cors import CORS
 
-# JWT configuration
-JWT_SECRET = secrets.token_hex(32)
+# JWT configuration — persist the secret so a restart does not log everyone out
+def _load_jwt_secret() -> str:
+    secret_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'data', 'jwt.secret'
+    )
+    try:
+        if os.path.exists(secret_path):
+            saved = open(secret_path, 'r').read().strip()
+            if len(saved) >= 32:
+                return saved
+    except Exception:
+        pass
+    secret = secrets.token_hex(32)
+    try:
+        os.makedirs(os.path.dirname(secret_path), exist_ok=True)
+        with open(secret_path, 'w') as f:
+            f.write(secret)
+        os.chmod(secret_path, 0o600)
+    except Exception:
+        pass
+    return secret
+
+JWT_SECRET = _load_jwt_secret()
 JWT_ALGORITHM = 'HS256'
 JWT_EXPIRATION_HOURS = 3
 
@@ -88,6 +111,48 @@ def check_jwt():
     return None
 
 # =============================================================================
+# Product information (shown on the 关于 page)
+# =============================================================================
+
+APP_VERSION = '1.2.0'
+APP_NAME = 'EasyNAS'
+APP_TAGLINE = '家用简易 NAS，一台低功耗小主机加一块硬盘，就有自己的私有云'
+
+APP_FEATURES = [
+    {'name': '多协议下载', 'desc': '支持 BT、磁力链、HTTP/HTTPS、FTP、迅雷链接，断点续传'},
+    {'name': '做种控制', 'desc': '下载完成即停止对外上传，文件自动归入下载目录'},
+    {'name': '带宽管理', 'desc': '上传全局限速，下载按时段限速，超出时段自动放开'},
+    {'name': '网络共享', 'desc': 'Samba 共享，手机、电脑、电视可直接访问下载好的文件'},
+    {'name': '文件管理', 'desc': '在线浏览、新建、重命名、复制、移动、删除'},
+    {'name': '远程管理', 'desc': '随时随地添加下载任务，浏览器打开就能用'},
+]
+
+APP_CHANGELOG = [
+    {
+        'version': '1.2.0',
+        'date': '2026-12-15',
+        'items': [
+            '新增带宽管理：上传限速全天生效，下载可按时间段设限，超时自动放开',
+            '下载完成后自动停止上传并归档，不再需要手动点「完成」',
+            '修复任务数量较多时列表不显示的问题',
+            '设置页与修改密码页改为居中自适应布局',
+            '新增「关于」页面，查看版本与更新说明',
+        ],
+    },
+    {
+        'version': '1.1.0',
+        'date': '2026-12-09',
+        'items': [
+            '新增「完成」按钮，可手动停止做种并把文件归入下载目录',
+            '修复磁力链接取到元数据后无法停止做种的问题',
+            '修复迅雷链接解码错误',
+            '全新管理界面，任务列表支持协议标识、进度与上传速率',
+        ],
+    },
+]
+
+
+# =============================================================================
 # Download Types
 # =============================================================================
 
@@ -129,6 +194,86 @@ class DownloadTask:
     _stop_event: any = field(default_factory=threading.Event)  # For HTTP download pause
 
 # =============================================================================
+# Bandwidth limiting
+# =============================================================================
+
+class RateLimiter:
+    """Token bucket used to cap HTTP/FTP download throughput.
+
+    A single instance is shared by every HTTP worker so the cap applies to
+    the whole application rather than to one task. A rate of 0 means no cap.
+    """
+
+    # Burst allowance, small enough that a low cap still feels enforced
+    MAX_BURST = 64 * 1024
+
+    def __init__(self, rate: int = 0):
+        self._lock = threading.Lock()
+        self._rate = 0
+        self._tokens = 0.0
+        self._last = time.time()
+        # Smoothed throughput actually granted, used to share the budget
+        self._granted = 0.0
+        self._window_start = time.time()
+        self.set_rate(rate)
+
+    @property
+    def rate(self) -> int:
+        with self._lock:
+            return self._rate
+
+    def granted_rate(self) -> int:
+        """Average throughput granted over the last few seconds."""
+        with self._lock:
+            elapsed = time.time() - self._window_start
+            if elapsed < 1.0:
+                return int(self._granted)
+            return int(self._granted / elapsed)
+
+    def set_rate(self, rate):
+        rate = max(0, int(rate or 0))
+        with self._lock:
+            self._rate = rate
+            # Allow a small burst so short transfers are not needlessly slow.
+            self._tokens = min(rate, self.MAX_BURST)
+            self._last = time.time()
+            self._granted = 0.0
+            self._window_start = time.time()
+
+    def acquire(self, size: int):
+        """Block until `size` bytes may be transferred."""
+        if size <= 0:
+            return
+        while True:
+            with self._lock:
+                if self._rate <= 0:
+                    self._granted += size
+                    self._roll_window()
+                    return
+                now = time.time()
+                self._tokens = min(
+                    self._rate,
+                    self._tokens + (now - self._last) * self._rate
+                )
+                self._last = now
+                if self._tokens >= size:
+                    self._tokens -= size
+                    self._granted += size
+                    self._roll_window()
+                    return
+                wait = (size - self._tokens) / self._rate
+            time.sleep(min(max(wait, 0.01), 0.5))
+
+    def _roll_window(self):
+        """Reset the throughput window once it gets long enough to be stable."""
+        now = time.time()
+        elapsed = now - self._window_start
+        if elapsed >= 3.0:
+            self._granted = 0.0
+            self._window_start = now
+
+
+# =============================================================================
 # Download Manager
 # =============================================================================
 
@@ -149,6 +294,16 @@ class DownloadManager:
         self._state_file = os.path.join(self._data_dir, "tasks.json")
         self._settings_file = os.path.join(self._data_dir, "settings.json")
 
+        # Shared limiter for HTTP/FTP downloads (aria2 handles its own traffic)
+        self._http_limiter = RateLimiter(0)
+        # Limits currently in force, used to avoid redundant aria2 calls
+        self._applied_download_limit = -1
+        self._applied_upload_limit = -1
+        self._applied_aria2_download_limit = -1
+        self._current_download_limit = 0
+        # Tasks whose payload still needs to be moved into the download dir
+        self._archive_queue: Dict[str, dict] = {}
+
         # Create directories
         os.makedirs(self._temp_path, exist_ok=True)
         os.makedirs(self._data_dir, exist_ok=True)
@@ -166,6 +321,9 @@ class DownloadManager:
         # Restore tasks from saved state
         self._restore_tasks()
 
+        # Apply the configured bandwidth limits to the engine
+        self.apply_bandwidth_limits(force=True)
+
     def _load_settings(self) -> dict:
         """Load settings from file"""
         default_settings = {
@@ -180,6 +338,13 @@ class DownloadManager:
             'shareUsername': '',
             'sharePassword': '',
             'shareReadOnly': False,
+            # 上传限速：字节/秒，0 表示不限速（全天生效，不分时段）
+            'uploadLimit': 0,
+            # 下载限速时段：[{start:'HH:MM', end:'HH:MM', limit: bytes/s, days:[0..6]}]
+            # 时段之外不限制下载速度
+            'downloadSchedules': [],
+            # 下载完成后自动停止上传并归档（关闭后需手动点「完成」）
+            'autoFinish': True,
         }
         if not os.path.exists(self._settings_file):
             return default_settings
@@ -213,8 +378,14 @@ class DownloadManager:
         project_root = os.path.dirname(backend_dir)
         result = os.path.join(project_root, path)
         result = os.path.normpath(result)
-        logger.info(f"_get_abs_path('{path}'): backend_dir={backend_dir}, project_root={project_root}, result={result}")
         return result
+
+    def _sanitize_share_name(self, name: str) -> str:
+        cleaned = re.sub(r'[^A-Za-z0-9._-]', '', (name or '').strip())[:32]
+        return cleaned or 'easynas'
+
+    def _sanitize_share_text(self, text: str) -> str:
+        return re.sub(r'[\r\n\x00]', ' ', text or '').strip()[:128]
 
     def _validate_path(self, path: str) -> bool:
         """Validate path exists and is writable, create if needed"""
@@ -306,8 +477,8 @@ class DownloadManager:
     def _generate_smb_conf(self) -> str:
         """Generate smb.conf based on current settings"""
         share_path = self._downloads_dir
-        share_name = self._settings.get('shareName', 'easynas')
-        share_desc = self._settings.get('shareDescription', 'EasyNAS Download Share')
+        share_name = self._sanitize_share_name(self._settings.get('shareName', 'easynas'))
+        share_desc = self._sanitize_share_text(self._settings.get('shareDescription', 'EasyNAS Download Share'))
         guest_access = self._settings.get('guestAccess', True)
         read_only = self._settings.get('shareReadOnly', False)
         username = self._settings.get('shareUsername', '')
@@ -352,10 +523,19 @@ class DownloadManager:
         except Exception as e:
             logger.error(f"Failed to reload samba config: {e}")
 
+    def _stop_our_samba(self):
+        """Stop only the Samba processes started with this app's config."""
+        conf = self._get_smb_conf_path()
+        subprocess.run(['pkill', '-f', conf], capture_output=True)
+
     def enable_share(self) -> dict:
         """Enable file sharing"""
         if not self._check_samba_installed():
-            return {'success': False, 'error': 'Samba is not installed. Please install with: brew install samba'}
+            if sys.platform == 'darwin':
+                hint = 'brew install samba'
+            else:
+                hint = 'sudo apt install samba  或  sudo yum install samba'
+            return {'success': False, 'error': f'Samba 未安装。请先安装：{hint}'}
 
         try:
             # Generate smb.conf
@@ -384,10 +564,9 @@ class DownloadManager:
                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     proc.communicate(input=f"{password}\n{password}\n".encode())
 
-            # Stop smbd if running
-            subprocess.run(['pkill', 'smbd'], capture_output=True)
-            subprocess.run(['pkill', 'nmbd'], capture_output=True)
-            time.sleep(1)
+            # Stop only our own smbd/nmbd, never the system Samba
+            self._stop_our_samba()
+            time.sleep(0.5)
 
             # Start smbd and nmbd with custom config
             subprocess.Popen(['smbd', '-s', smb_conf, '-F'],
@@ -408,8 +587,7 @@ class DownloadManager:
     def disable_share(self) -> dict:
         """Disable file sharing"""
         try:
-            subprocess.run(['pkill', 'smbd'], capture_output=True)
-            subprocess.run(['pkill', 'nmbd'], capture_output=True)
+            self._stop_our_samba()
             self._settings['shareEnabled'] = False
             self._save_settings()
             return {'success': True}
@@ -419,13 +597,9 @@ class DownloadManager:
 
     def get_share_status(self) -> dict:
         """Get current share status"""
-        # Check if smbd is running (for Linux with full Samba)
-        result = subprocess.run(['pgrep', '-f', 'smbd.*easynas'], capture_output=True)
+        conf = self._get_smb_conf_path()
+        result = subprocess.run(['pgrep', '-f', conf], capture_output=True)
         is_running = result.returncode == 0
-        # Also check for any smbd process if full Samba is installed
-        if not is_running and self._check_samba_installed():
-            result = subprocess.run(['pgrep', '-f', 'smbd'], capture_output=True)
-            is_running = result.returncode == 0
 
         return {
             'installed': self._check_samba_installed(),
@@ -437,12 +611,149 @@ class DownloadManager:
     def _max_concurrent(self) -> int:
         return self._settings.get('maxConcurrent', 5)
 
+    # ------------------------------------------------------------------
+    # Bandwidth limiting
+    # ------------------------------------------------------------------
+    def _parse_hhmm(self, text: str) -> Optional[int]:
+        """'HH:MM' -> minutes since midnight."""
+        if not text or not isinstance(text, str):
+            return None
+        m = re.match(r'^\s*(\d{1,2})\s*:\s*(\d{1,2})\s*$', text)
+        if not m:
+            return None
+        h, mi = int(m.group(1)), int(m.group(2))
+        if h > 23 or mi > 59:
+            return None
+        return h * 60 + mi
+
+    def _normalize_schedules(self, raw) -> list:
+        """Validate and clean the download limit schedule."""
+        result = []
+        if not isinstance(raw, list):
+            return result
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            start = self._parse_hhmm(item.get('start', ''))
+            end = self._parse_hhmm(item.get('end', ''))
+            if start is None or end is None:
+                continue
+            try:
+                limit = int(item.get('limit', 0))
+            except (TypeError, ValueError):
+                continue
+            if limit < 0:
+                limit = 0
+            days = item.get('days')
+            if not isinstance(days, list) or not days:
+                days = [0, 1, 2, 3, 4, 5, 6]
+            try:
+                days = sorted({int(d) % 7 for d in days})
+            except (TypeError, ValueError):
+                days = [0, 1, 2, 3, 4, 5, 6]
+            result.append({
+                'start': f"{start // 60:02d}:{start % 60:02d}",
+                'end': f"{end // 60:02d}:{end % 60:02d}",
+                'limit': limit,
+                'days': days,
+            })
+        return result
+
+    def _schedule_active(self, sched: dict, now: datetime.datetime) -> bool:
+        """Is this schedule window covering the given moment?"""
+        start = self._parse_hhmm(sched['start'])
+        end = self._parse_hhmm(sched['end'])
+        if start is None or end is None:
+            return False
+        if now.weekday() not in sched.get('days', []):
+            return False
+        current = now.hour * 60 + now.minute
+        if start == end:
+            return True
+        # A window may run past midnight, e.g. 23:00 -> 06:00
+        if start < end:
+            return start <= current < end
+        return current >= start or current < end
+
+    def _effective_download_limit(self) -> int:
+        """Download speed cap for right now. 0 means unlimited.
+
+        Outside every configured window the download speed is released.
+        """
+        schedules = self._settings.get('downloadSchedules') or []
+        if not schedules:
+            return 0
+        now = datetime.datetime.now()
+        active = [s for s in schedules if self._schedule_active(s, now)]
+        if not active:
+            return 0
+        # The most restrictive window wins if several overlap
+        return min(int(s.get('limit', 0)) for s in active)
+
+    def _upload_limit(self) -> int:
+        """Upload speed cap. Applies at all times, no schedule."""
+        try:
+            return max(0, int(self._settings.get('uploadLimit', 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _aria2_set_global_limit(self, name: str, value: int):
+        result = self._aria2_call("aria2.changeGlobalOption", [{name: str(value)}])
+        if isinstance(result, dict) and "result" in result:
+            return True
+        logger.debug(f"aria2 changeGlobalOption {name}={value} failed: {result}")
+        return False
+
+    def apply_bandwidth_limits(self, force: bool = False):
+        """Push the current limits to aria2 and to the HTTP workers.
+
+        The download cap is a single budget shared by both transports: the
+        HTTP workers get the full allowance, aria2 gets what is left over.
+        """
+        download_limit = self._effective_download_limit()
+        upload_limit = self._upload_limit()
+        self._current_download_limit = download_limit
+
+        if force or download_limit != self._applied_download_limit:
+            self._applied_download_limit = download_limit
+            self._http_limiter.set_rate(download_limit)
+            self._applied_aria2_download_limit = -1
+            logger.info(f"Download limit now {download_limit} B/s")
+
+        # Share one budget between the HTTP workers and the engine
+        aria2_limit = download_limit
+        if download_limit > 0:
+            used = self._http_limiter.granted_rate()
+            aria2_limit = max(0, download_limit - used)
+        if force or abs(aria2_limit - self._applied_aria2_download_limit) > max(65536, download_limit // 20):
+            self._applied_aria2_download_limit = aria2_limit
+            self._aria2_set_global_limit("max-overall-download-limit", aria2_limit)
+
+        if force or upload_limit != self._applied_upload_limit:
+            self._applied_upload_limit = upload_limit
+            self._aria2_set_global_limit("max-overall-upload-limit", upload_limit)
+            logger.info(f"Upload limit now {upload_limit} B/s")
+
+    def get_bandwidth_status(self) -> dict:
+        """Current limits plus the schedule, for the UI."""
+        schedules = self._settings.get('downloadSchedules') or []
+        now = datetime.datetime.now()
+        active = [s for s in schedules if self._schedule_active(s, now)]
+        return {
+            'downloadLimit': self._effective_download_limit(),
+            'uploadLimit': self._upload_limit(),
+            'schedules': schedules,
+            'activeSchedules': active,
+            'limitedNow': bool(active),
+            'httpRate': self._http_limiter.granted_rate(),
+        }
+
     def get_settings(self) -> dict:
         """Get current settings"""
         return {
             'maxConcurrent': self._settings.get('maxConcurrent', 5),
             'deleteConfirm': self._settings.get('deleteConfirm', True),
-            'deleteWithFiles': self._settings.get('deleteWithFiles', False),
+            'deleteWithFiles': self._settings.get('deleteWithFiles', True),
             'savePath': DOWNLOADS_DIR,  # Always return fixed value
             'shareEnabled': self._settings.get('shareEnabled', False),
             'shareName': self._settings.get('shareName', 'easynas'),
@@ -450,6 +761,9 @@ class DownloadManager:
             'guestAccess': self._settings.get('guestAccess', True),
             'shareUsername': self._settings.get('shareUsername', ''),
             'shareReadOnly': self._settings.get('shareReadOnly', False),
+            'uploadLimit': self._upload_limit(),
+            'downloadSchedules': self._settings.get('downloadSchedules') or [],
+            'autoFinish': self._settings.get('autoFinish', True),
         }
 
     def update_settings(self, settings: dict):
@@ -463,18 +777,29 @@ class DownloadManager:
             self._settings['deleteConfirm'] = bool(settings['deleteConfirm'])
         if 'deleteWithFiles' in settings:
             self._settings['deleteWithFiles'] = bool(settings['deleteWithFiles'])
+        if 'uploadLimit' in settings:
+            try:
+                self._settings['uploadLimit'] = max(0, int(settings['uploadLimit'] or 0))
+            except (TypeError, ValueError):
+                pass
+        if 'downloadSchedules' in settings:
+            self._settings['downloadSchedules'] = self._normalize_schedules(settings['downloadSchedules'])
+        if 'autoFinish' in settings:
+            self._settings['autoFinish'] = bool(settings['autoFinish'])
+        # Limits may have changed, apply them right away
+        self.apply_bandwidth_limits(force=True)
         # savePath is now fixed, ignore any attempts to change it
         # Share settings
         if 'shareEnabled' in settings:
             self._settings['shareEnabled'] = bool(settings['shareEnabled'])
         share_name_changed = False
         if 'shareName' in settings:
-            new_name = settings['shareName'].strip() or 'easynas'
+            new_name = self._sanitize_share_name(settings['shareName'])
             if new_name != self._settings.get('shareName', 'easynas'):
                 self._settings['shareName'] = new_name
                 share_name_changed = True
         if 'shareDescription' in settings:
-            self._settings['shareDescription'] = settings['shareDescription'].strip()
+            self._settings['shareDescription'] = self._sanitize_share_text(settings['shareDescription'])
         if 'guestAccess' in settings:
             self._settings['guestAccess'] = bool(settings['guestAccess'])
         if 'shareUsername' in settings:
@@ -513,8 +838,10 @@ class DownloadManager:
                 "--max-connection-per-server", "16",
                 "--split", "16",
                 "--bt-max-peers", "100",
-                "--bt-seed-unverified=true",
-                "--seed-time=0",  # 下载完成后不做种（0 = 完成即停止）
+                "--bt-seed-unverified=false",
+                "--bt-detach-seed-only=true",
+                "--seed-time=0",
+                "--seed-ratio=0.0",
                 "--continue=true",
                 "--quiet"
             ]
@@ -542,7 +869,7 @@ class DownloadManager:
             return [p for p in task.final_paths if os.path.exists(p)]
 
         # For HTTP downloads, find the file by task name
-        if task.download_type == 'http' and task.name:
+        if task.download_type in ('http', 'ftp') and task.name:
             file_path = os.path.join(task.save_path, task.name)
             if os.path.exists(file_path):
                 files.append(file_path)
@@ -653,6 +980,276 @@ class DownloadManager:
                 logger.debug(f"{method} {gid} failed: {e}")
         logger.info(f"Stopped aria2 task (no more seeding): {gid}")
 
+    def _normalize_infohash(self, raw: str) -> Optional[str]:
+        """Normalize v1 hex, base32 and v2 hex info hashes so lookups match aria2."""
+        if not raw:
+            return None
+        raw = raw.strip().lower()
+        if re.fullmatch(r'[a-f0-9]{40}', raw) or re.fullmatch(r'[a-f0-9]{64}', raw):
+            return raw
+        if re.fullmatch(r'[a-z2-7]{32}', raw):
+            try:
+                return base64.b32decode(raw.upper()).hex()
+            except Exception:
+                return raw
+        return raw
+
+    def _task_infohash(self, task: DownloadTask) -> Optional[str]:
+        if task.download_type != 'magnet':
+            return None
+        return self._normalize_infohash(self._extract_infohash_from_magnet(task.url) or '')
+
+    def _iter_aria2_downloads(self):
+        keys = ["status", "totalLength", "completedLength", "downloadSpeed", "uploadSpeed",
+                "connections", "errorCode", "errorMessage", "files", "infoHash", "gid",
+                "seeder", "followedBy", "bittorrent", "dir"]
+        for method, params in (
+            ("aria2.tellActive", [keys]),
+            ("aria2.tellWaiting", [0, 200, keys]),
+            ("aria2.tellStopped", [0, 100, keys]),
+        ):
+            result = self._aria2_call(method, params)
+            items = result.get("result") if isinstance(result, dict) else None
+            if isinstance(items, list):
+                for item in items:
+                    yield item
+
+    def _download_matches_task(self, download: dict, task: DownloadTask) -> bool:
+        gid = download.get("gid")
+        if gid and gid == task.aria2_gid:
+            return True
+        info = self._normalize_infohash(download.get("infoHash") or "")
+        want = self._task_infohash(task)
+        if info and want and info == want:
+            return True
+        work = os.path.normpath(task.save_path or "")
+        if not work:
+            return False
+        dir_ = os.path.normpath(download.get("dir") or "")
+        if dir_ and (dir_ == work or dir_.startswith(work + os.sep)):
+            return True
+        for f in download.get("files") or []:
+            path = os.path.normpath(f.get("path") or "")
+            if path and (path == work or path.startswith(work + os.sep)):
+                return True
+        return False
+
+    def _apply_seed_policy(self, gid: str):
+        """Ask aria2 not to keep uploading after the payload is complete."""
+        if not gid:
+            return
+        try:
+            self._aria2_call("aria2.changeOption", [gid, {
+                "seed-time": "0",
+                "seed-ratio": "0.0",
+            }])
+        except Exception as e:
+            logger.debug(f"changeOption seed policy {gid}: {e}")
+
+    def _bind_live_gid(self, task: DownloadTask):
+        """Follow aria2's metadata→content handoff so we control the real torrent."""
+        if task.download_type not in ('bt', 'magnet') or not task.aria2_gid:
+            return
+        status = self._aria2_get_status(task.aria2_gid)
+        if status:
+            followed = status.get("followedBy") or []
+            if isinstance(followed, str):
+                followed = [followed]
+            if followed:
+                task.aria2_gid = followed[-1]
+        best = None
+        try:
+            for download in self._iter_aria2_downloads():
+                if not self._download_matches_task(download, task):
+                    continue
+                files = download.get("files") or []
+                metadata_only = len(files) == 1 and "[METADATA]" in (files[0].get("path") or "")
+                if metadata_only:
+                    best = best or download
+                    continue
+                best = download
+                if download.get("status") in ("active", "waiting", "paused"):
+                    break
+        except Exception as e:
+            logger.debug(f"bind live gid failed: {e}")
+        if best and best.get("gid"):
+            task.aria2_gid = best["gid"]
+        self._apply_seed_policy(task.aria2_gid)
+        bt = ((best or status or {}).get("bittorrent") or {}).get("info") or {}
+        real_name = bt.get("name")
+        if real_name and task.name in ("", "Magnet Download", "Untitled"):
+            task.name = real_name
+
+    def _content_finished(self, status: dict) -> bool:
+        if not status or self._is_metadata_complete_only(status):
+            return False
+        total = int(status.get("totalLength") or 0)
+        done = int(status.get("completedLength") or 0)
+        if total <= 0:
+            return False
+        seeder = str(status.get("seeder", "")).lower() == "true"
+        if done >= total:
+            return True
+        return seeder and done >= int(total * 0.995)
+
+    def _stop_downloads_for_task(self, task: DownloadTask):
+        """Remove the task from the engine so it stops uploading at once."""
+        gids = set()
+        if task.aria2_gid:
+            gids.add(task.aria2_gid)
+        try:
+            for download in self._iter_aria2_downloads():
+                if download.get("status") == "complete":
+                    continue
+                if self._download_matches_task(download, task) and download.get("gid"):
+                    gids.add(download["gid"])
+        except Exception as e:
+            logger.debug(f"scan aria2 downloads failed: {e}")
+        for gid in gids:
+            self._stop_aria2_task(gid)
+        # The task no longer belongs to the engine
+        task.aria2_gid = ""
+        task.upload_speed = 0
+        task.connections = 0
+
+    def _mark_completed(self, task: DownloadTask):
+        task.metadata_received_at = 0
+        task.progress = 100.0
+        if task.total_bytes > 0:
+            task.downloaded_bytes = task.total_bytes
+        task.speed = 0
+        task.upload_speed = 0
+        task.connections = 0
+        task.user_paused = False
+        task.completed_at = task.completed_at or time.time()
+        task.status = DownloadStatus.COMPLETED
+        task._finish_attempted = True
+
+    def _mark_seeding(self, task: DownloadTask, status: dict = None, note: str = ""):
+        task.metadata_received_at = 0
+        task.progress = 100.0
+        if task.total_bytes > 0:
+            task.downloaded_bytes = max(task.downloaded_bytes, task.total_bytes)
+        task.speed = 0
+        task.status = DownloadStatus.SEEDING
+        task.error_msg = note or "下载已完成，仍在对外做种。点「完成」停止上传，文件才会归入下载目录供使用"
+        if status:
+            task.upload_speed = int(status.get("uploadSpeed") or 0)
+            task.connections = int(status.get("connections") or 0)
+
+    def _archive_task(self, task: DownloadTask, files: list = None) -> bool:
+        paths = []
+        for f in (files or []):
+            path = f if isinstance(f, str) else (f or {}).get("path", "")
+            if path and "[METADATA]" not in path:
+                paths.append(path)
+        return self._move_downloaded_files(task, paths)
+
+    def _finalize_completed_download(self, task: DownloadTask, files: list = None, force: bool = False) -> bool:
+        """Stop uploading and move the files into the usable directory.
+
+        Uploading is stopped first and unconditionally, so a finished task
+        never keeps serving others' traffic. Moving the files can lag behind
+        (the engine may still hold them), in which case the task is queued
+        for a background retry and the user can also press 完成.
+        """
+        if getattr(task, '_finalizing', False):
+            return False
+        if task.status == DownloadStatus.COMPLETED and task.final_paths:
+            return True
+        task._finalizing = True
+        try:
+            # 1) Stop uploading right away, regardless of the file move
+            self._stop_downloads_for_task(task)
+            if force:
+                time.sleep(0.35)
+
+            # 2) Move the payload into the download directory
+            ok = self._archive_task(task, files)
+            if not ok and force:
+                time.sleep(0.4)
+                ok = self._archive_task(task, files)
+
+            if ok:
+                self._mark_completed(task)
+                task.error_msg = ""
+                self._archive_queue.pop(task.id, None)
+                logger.info(f"Task {task.id} finalized: upload stopped, files ready to use")
+                return True
+
+            # 3) The files are not movable yet — retry in the background
+            self._queue_for_archive(task, files)
+            self._mark_seeding(
+                task,
+                note="已停止上传，文件正在归档，稍候自动完成；也可手动点「完成」",
+            )
+            return False
+        finally:
+            task._finalizing = False
+
+    def _queue_for_archive(self, task: DownloadTask, files: list = None):
+        """Remember a task whose files still need to be moved."""
+        entry = self._archive_queue.get(task.id)
+        if entry:
+            entry['attempts'] += 1
+            if files:
+                entry['files'] = files
+        else:
+            self._archive_queue[task.id] = {
+                'task': task.id,
+                'files': files or [],
+                'attempts': 1,
+                'next_try': time.time() + 2,
+            }
+
+    def _archive_worker(self):
+        """Background retry for tasks whose files could not be moved yet."""
+        while True:
+            try:
+                now = time.time()
+                for task_id, entry in list(self._archive_queue.items()):
+                    if now < entry['next_try']:
+                        continue
+                    task = self.tasks.get(task_id)
+                    if not task:
+                        self._archive_queue.pop(task_id, None)
+                        continue
+                    if task.status == DownloadStatus.COMPLETED and task.final_paths:
+                        self._archive_queue.pop(task_id, None)
+                        continue
+                    if self._archive_task(task, entry.get('files') or []):
+                        self._mark_completed(task)
+                        task.error_msg = ""
+                        self._archive_queue.pop(task_id, None)
+                        logger.info(f"Task {task_id} archived on retry")
+                    else:
+                        entry['attempts'] += 1
+                        entry['next_try'] = now + min(30, 2 * entry['attempts'])
+            except Exception as e:
+                logger.debug(f"archive worker error: {e}")
+            time.sleep(2)
+
+    def finish_task(self, task_id: str):
+        """完成：停止对外做种，把文件归入下载目录，使任务可以正常使用。"""
+        task = self.tasks.get(task_id)
+        if not task:
+            return False, "任务不存在"
+        if task.status == DownloadStatus.COMPLETED and task.final_paths:
+            return True, "已完成"
+        if task.download_type in ('bt', 'magnet'):
+            self._bind_live_gid(task)
+            status = self._aria2_get_status(task.aria2_gid) if task.aria2_gid else None
+            finished = task.status == DownloadStatus.SEEDING or task.progress >= 100
+            if status and self._content_finished(status):
+                finished = True
+            if status and not finished and status.get("status") in ("active", "waiting", "paused"):
+                return False, "下载尚未完成，不能结束做种"
+        ok = self._finalize_completed_download(task, force=True)
+        self._save_state()
+        if ok or task.status == DownloadStatus.COMPLETED:
+            return True, "已停止做种，文件可以使用"
+        return False, task.error_msg or "停止做种失败"
+
     def _move_downloaded_files(self, task: DownloadTask, paths: list = None) -> bool:
         """把下载完成的内容从工作目录移动到任务指定的目录（不存在则新建）。成功返回 True"""
         target = os.path.normpath(task.target_dir or self._downloads_dir)
@@ -666,7 +1263,7 @@ class DownloadManager:
 
             # 1) 找出需要移动的“顶层条目”（单个文件，或种子的根文件夹）
             entries = []
-            if task.download_type == 'http':
+            if task.download_type in ('http', 'ftp'):
                 if task.name:
                     entries.append(os.path.join(src_dir, task.name))
             else:
@@ -705,17 +1302,31 @@ class DownloadManager:
             if moved:
                 task.final_paths = moved
             if errors:
+                # Keep save_path pointing at the work dir so a retry can pick
+                # up the entries that failed to move.
                 task.error_msg = "移动文件失败: " + "; ".join(errors)
                 return False
 
             if moved:
                 task.save_path = target
             elif entries:
-                logger.warning(f"Task {task.id}: nothing to move, source files not found in {src_dir}")
+                # The sources are gone: either a previous attempt already moved
+                # them, or the payload never landed in the work dir.
+                if task.final_paths and all(os.path.exists(p) for p in task.final_paths):
+                    task.save_path = target
+                else:
+                    logger.warning(f"Task {task.id}: nothing to move, source files not found in {src_dir}")
+                    task.error_msg = "文件仍在临时目录，尚未归入下载目录"
+                    return False
 
-            # 3) 清理该任务独立的临时工作目录（残留的 .aria2 控制文件等）
+            # Only remove the work dir once the payload is gone (control files may remain).
             if is_work_dir and os.path.isdir(src_dir):
-                shutil.rmtree(src_dir, ignore_errors=True)
+                leftover = [n for n in os.listdir(src_dir) if not n.endswith(('.aria2', '.torrent'))]
+                if not leftover:
+                    shutil.rmtree(src_dir, ignore_errors=True)
+                elif not moved:
+                    task.error_msg = "文件仍被占用，未能归入下载目录"
+                    return False
             return True
         except Exception as e:
             task.error_msg = f"移动文件失败: {e}"
@@ -723,26 +1334,15 @@ class DownloadManager:
             return False
 
     def _on_bt_completed(self, task: DownloadTask, files: list):
-        """BT/磁力任务下载完成：先停止做种，再把文件移动到指定目录，最后标记完成"""
-        paths = [f.get('path', '') for f in (files or [])
-                 if '[METADATA]' not in f.get('path', '')]
+        """BT/磁力下载完成：停止上传并把文件归档到下载目录。
 
-        task.metadata_received_at = 0
-        task.error_msg = ""
-        task.progress = 100.0
-        if task.total_bytes > 0:
-            task.downloaded_bytes = task.total_bytes
-        task.speed = 0
-        task.upload_speed = 0
-        task.connections = 0
-        task.completed_at = time.time()
-
-        # 关键：停止做种。aria2 在“下载完成”后会继续 active 做种并占用文件，
-        # 必须先把任务从 aria2 移除，才能停止上传、才能安全移动文件
-        self._stop_aria2_task(task.aria2_gid)
-
-        self._move_downloaded_files(task, paths)
-        task.status = DownloadStatus.COMPLETED
+        默认自动完成，不让任务继续对外做种。用户关闭「下载完成自动停止」
+        后，任务会留在做种状态，等手动点「完成」。
+        """
+        if not self._settings.get('autoFinish', True):
+            self._mark_seeding(task)
+            return
+        self._finalize_completed_download(task, files, force=False)
 
     def _save_state(self):
         """Save tasks state to disk"""
@@ -852,10 +1452,15 @@ class DownloadManager:
                         logger.info(f"Restarting task {task.id}: {task.name}")
                         # Keep as IDLE (队列中), aria2 will handle actual status
                         self._restart_bt_task(task)
-                    elif task.download_type == 'http':
+                    elif task.download_type in ('http', 'ftp'):
                         logger.info(f"Restarting task {task.id}: {task.name}")
                         # Keep as IDLE, queue system will start it
                         self._start_next_waiting_task()
+                elif task.status == DownloadStatus.SEEDING:
+                    # aria2 was just restarted, so nothing is uploading anymore.
+                    # Archive the files so they can be used without another click.
+                    logger.info(f"Restored seeding task {task.id}: {task.name}, archiving")
+                    self._finalize_completed_download(task, force=True)
                 else:
                     logger.info(f"Restored task {task.id}: {task.name} (status: {task.status.value})")
 
@@ -870,7 +1475,8 @@ class DownloadManager:
         options = {
             "dir": task.save_path,
             "bt-tracker": ",".join(self.PUBLIC_TRACKERS),
-            "seed-time": "0",  # 下载完成后不做种
+            "seed-time": "0",
+            "seed-ratio": "0.0",
         }
 
         if task.download_type == 'magnet':
@@ -935,7 +1541,7 @@ class DownloadManager:
             params.append(options)
 
         result = self._aria2_call("aria2.addUri", params)
-        if "result" in result:
+        if isinstance(result, dict) and "result" in result:
             return result["result"]
         logger.error(f"aria2.addUri failed: {result}")
         return None
@@ -950,7 +1556,7 @@ class DownloadManager:
             params.append(options)
 
         result = self._aria2_call("aria2.addTorrent", params)
-        if "result" in result:
+        if isinstance(result, dict) and "result" in result:
             return result["result"]
         logger.error(f"aria2.addTorrent failed: {result}")
         return None
@@ -961,7 +1567,8 @@ class DownloadManager:
             "aria2.tellStatus",
             [gid, ["status", "totalLength", "completedLength",
                    "downloadSpeed", "uploadSpeed", "connections",
-                   "errorCode", "errorMessage", "files", "infoHash"]]
+                   "errorCode", "errorMessage", "files", "infoHash",
+                   "gid", "seeder", "followedBy", "bittorrent", "dir"]]
         )
         if result and "result" in result:
             return result["result"]
@@ -974,7 +1581,7 @@ class DownloadManager:
             [["status", "totalLength", "completedLength", "downloadSpeed",
               "connections", "errorCode", "errorMessage", "files", "infoHash", "gid", "seeder"]]
         )
-        if "result" in result:
+        if isinstance(result, dict) and "result" in result:
             return result["result"]
         return []
 
@@ -990,7 +1597,7 @@ class DownloadManager:
             [0, 100, [["status", "totalLength", "completedLength", "downloadSpeed",
                        "connections", "errorCode", "errorMessage", "files", "infoHash", "gid"]]]
         )
-        if "result" in result:
+        if isinstance(result, dict) and "result" in result:
             for download in result["result"]:
                 if download.get("infoHash", "").lower() == info_hash.lower():
                     return download.get("gid")
@@ -999,13 +1606,12 @@ class DownloadManager:
     def _extract_infohash_from_magnet(self, magnet_url: str) -> Optional[str]:
         """Extract infoHash from magnet URL"""
         # Magnet format: magnet:?xt=urn:btih:<infohash>&dn=<name>&tr=...
-        match = re.search(r'btih:([a-fA-F0-9]{40})', magnet_url)
+        match = re.search(r'(?:btih|btmh):([a-fA-F0-9]{40,64})', magnet_url)
         if match:
-            return match.group(1).lower()
-        # Also try 32-char hash (base32 encoded)
+            return self._normalize_infohash(match.group(1))
         match = re.search(r'btih:([a-zA-Z2-7]{32})', magnet_url)
         if match:
-            return match.group(1).lower()
+            return self._normalize_infohash(match.group(1))
         return None
 
     def _is_metadata_complete_only(self, status: dict) -> bool:
@@ -1020,7 +1626,7 @@ class DownloadManager:
     def _aria2_pause(self, gid: str) -> bool:
         """Pause download"""
         result = self._aria2_call("aria2.pause", [gid])
-        return "result" in result
+        return isinstance(result, dict) and "result" in result
 
     def _aria2_resume(self, gid: str) -> bool:
         """Resume download"""
@@ -1037,12 +1643,12 @@ class DownloadManager:
     def _aria2_pause_all(self) -> bool:
         """Pause all downloads"""
         result = self._aria2_call("aria2.pauseAll", [])
-        return "result" in result
+        return isinstance(result, dict) and "result" in result
 
     def _aria2_resume_all(self) -> bool:
         """Resume all downloads"""
         result = self._aria2_call("aria2.unpauseAll", [])
-        return "result" in result
+        return isinstance(result, dict) and "result" in result
 
     def _aria2_change_max_concurrent(self, max_concurrent: int) -> bool:
         """Change aria2 max concurrent downloads setting"""
@@ -1068,7 +1674,9 @@ class DownloadManager:
 
         # HTTP/HTTPS/FTP
         parsed = urllib.parse.urlparse(url)
-        if parsed.scheme in ('http', 'https', 'ftp'):
+        if parsed.scheme == 'ftp':
+            return ('ftp', url)
+        if parsed.scheme in ('http', 'https'):
             return ('http', url)
 
         return ('unknown', url)
@@ -1082,54 +1690,69 @@ class DownloadManager:
         return count
 
     def _start_next_waiting_task(self):
-        """Start the next waiting task if there's capacity"""
+        """Start the next queued task if there is capacity.
+
+        A BT task already active in aria2 (for example waiting on metadata)
+        must not be unpaused again, and a failed task must not be retried
+        every second.
+        """
         if self._count_active_downloads() >= self._max_concurrent:
             return
 
         for task in self.tasks.values():
-            if task.status == DownloadStatus.IDLE:
-                if task.download_type == 'http':
-                    self._start_http_download(task)
+            if task.status != DownloadStatus.IDLE or task.user_paused:
+                continue
+            if task.download_type in ('http', 'ftp'):
+                self._start_http_download(task)
+                if self._count_active_downloads() >= self._max_concurrent:
+                    return
+            elif task.download_type in ('bt', 'magnet') and task.aria2_gid:
+                status = self._aria2_get_status(task.aria2_gid)
+                aria2_status = (status or {}).get('status')
+                if not status:
+                    self._restart_bt_task(task)
+                    continue
+                # active/paused/complete are owned by the progress updater
+                if aria2_status == 'waiting' and self._aria2_resume(task.aria2_gid):
+                    task.status = DownloadStatus.DOWNLOADING
+                    task.error_msg = ""
+                    logger.info(f"Started waiting BT/Magnet task: {task.id}")
                     if self._count_active_downloads() >= self._max_concurrent:
                         return
-                elif task.download_type in ('bt', 'magnet') and task.aria2_gid:
-                    # Resume BT/Magnet task
-                    if self._aria2_resume(task.aria2_gid):
-                        task.status = DownloadStatus.DOWNLOADING
-                        task.error_msg = ""
-                        logger.info(f"Started waiting BT/Magnet task: {task.id}")
-                        if self._count_active_downloads() >= self._max_concurrent:
-                            return
+            elif task.download_type in ('bt', 'magnet') and not task.aria2_gid:
+                self._restart_bt_task(task)
 
     def _reap_seeding_slots(self):
-        """清理仍在做种、占着 aria2 并发名额的“幽灵”任务。
+        """Drop ghost seeders that no longer belong to a live task.
 
-        aria2 的 max-concurrent-downloads 会把做种中的任务也算进去，
-        做种任务不退出，新任务就会一直“队列中”。这里只清理：
-        已经完成的任务、或不属于任何任务的做种条目；正在下载的任务不会被动。
+        Tasks the user has not finished (status seeding) are left alone.
+        They are detached from aria2's concurrency count, so they do not
+        block the queue.
         """
         try:
             active = self._aria2_get_active_downloads()
         except Exception:
             return
-        by_gid = {t.aria2_gid: t for t in self.tasks.values() if t.aria2_gid}
-        by_hash = {}
-        for t in self.tasks.values():
-            if t.download_type == 'magnet':
-                h = self._extract_infohash_from_magnet(t.url)
-                if h:
-                    by_hash[h] = t
+        if not isinstance(active, list):
+            return
         for d in active:
+            seeder = str(d.get("seeder", "")).lower() == "true"
             total = int(d.get("totalLength", 0) or 0)
             done = int(d.get("completedLength", 0) or 0)
-            seeding = str(d.get("seeder", "")).lower() == "true" or (total > 0 and done >= total)
-            if not seeding:
+            files = d.get("files") or []
+            metadata_only = len(files) == 1 and "[METADATA]" in (files[0].get("path") or "")
+            if metadata_only or not (seeder or (total > 0 and done >= total)):
+                continue
+            owner = None
+            for task in self.tasks.values():
+                if self._download_matches_task(d, task):
+                    owner = task
+                    break
+            if owner is not None and owner.status != DownloadStatus.COMPLETED:
                 continue
             gid = d.get("gid")
-            owner = by_gid.get(gid) or by_hash.get((d.get("infoHash") or "").lower())
-            if owner is None or owner.status == DownloadStatus.COMPLETED:
-                logger.info(f"Reaping seeding aria2 task {gid} (owner={owner.id if owner else None})")
-                self._stop_aria2_task(gid)
+            logger.info(f"Reaping seeding aria2 task {gid} (owner={owner.id if owner else None})")
+            self._stop_aria2_task(gid)
 
     def _queue_reason(self) -> str:
         """给“排队中”的任务一个可读的原因"""
@@ -1140,15 +1763,18 @@ class DownloadManager:
         return f"排队中：下载引擎并发名额已满（{n}/{self._max_concurrent}），等待空位"
 
     def _decode_thunder(self, thunder_url: str) -> str:
-        """Decode thunder:// URL to original URL"""
+        """Decode thunder:// URL. Payload is base64('AA' + url + 'ZZ'), not a character strip."""
         if not thunder_url.startswith('thunder://'):
             return thunder_url
-        encoded = thunder_url[10:].rstrip('/')
+        encoded = thunder_url[10:].split('&', 1)[0].rstrip('/')
+        encoded += '=' * (-len(encoded) % 4)
         try:
-            decoded = base64.b64decode(encoded).decode('utf-8')
-            return decoded.strip('EX')
-        except:
+            decoded = base64.b64decode(encoded).decode('utf-8', errors='ignore')
+        except Exception:
             return thunder_url
+        if decoded.startswith('AA') and decoded.endswith('ZZ') and len(decoded) > 4:
+            return decoded[2:-2]
+        return decoded or thunder_url
 
     def add_task(self, url: str, name: str = "", save_path: str = "") -> DownloadTask:
         """Add a new download task"""
@@ -1187,7 +1813,7 @@ class DownloadManager:
                     name = "Magnet Download"
             else:
                 parsed = urllib.parse.urlparse(real_url)
-                name = os.path.basename(parsed.path) or "Untitled"
+                name = urllib.parse.unquote(os.path.basename(parsed.path)) or "Untitled"
 
         # 最终保存目录：留空 = 下载目录；填写 = 下载目录下的子目录，不存在则新建
         try:
@@ -1219,12 +1845,11 @@ class DownloadManager:
             task.status = DownloadStatus.IDLE
             task.error_msg = "等待中..."
             self._start_bt_download(task)
-        elif download_type == 'http':
-            # HTTP downloads always start as IDLE, let queue system start them
+        elif download_type in ('http', 'ftp'):
+            # HTTP/FTP downloads start as IDLE; the queue starts them
             task.status = DownloadStatus.IDLE
             task.error_msg = "等待中..."
-            logger.info(f"Task {task_id} added as HTTP, status: IDLE")
-            # Try to start it immediately if there's capacity
+            logger.info(f"Task {task_id} added as {download_type}, status: IDLE")
             self._start_next_waiting_task()
 
         return task
@@ -1246,7 +1871,8 @@ class DownloadManager:
         options = {
             "dir": task.save_path,
             "bt-tracker": ",".join(self.PUBLIC_TRACKERS),
-            "seed-time": "0",  # 下载完成后不做种
+            "seed-time": "0",
+            "seed-ratio": "0.0",
         }
 
         logger.info(f"Starting BT download: {task.name}")
@@ -1287,14 +1913,74 @@ class DownloadManager:
             task.error_msg = "Failed to start download"
 
     def _start_http_download(self, task: DownloadTask):
-        """Start HTTP/FTP download in a thread"""
+        """Start HTTP/FTP download in a thread. Do not start a second writer."""
+        worker = getattr(task, '_worker', None)
+        if worker is not None and worker.is_alive():
+            task._stop_event.clear()
+            task.status = DownloadStatus.DOWNLOADING
+            return
         task._stop_event = threading.Event()
         thread = threading.Thread(target=self._http_download_worker, args=(task,))
         thread.daemon = True
+        task._worker = thread
         thread.start()
+
+    def _ftp_download_worker(self, task: DownloadTask):
+        """FTP download. requests cannot speak FTP, so this uses urllib."""
+        import urllib.request
+        task.status = DownloadStatus.DOWNLOADING
+        try:
+            parsed = urllib.parse.urlparse(task.url)
+            filename = task.name if task.name and task.name not in ('Untitled', '') else (
+                urllib.parse.unquote(os.path.basename(parsed.path)) or 'download'
+            )
+            task.name = filename
+            os.makedirs(task.save_path, exist_ok=True)
+            filepath = os.path.join(task.save_path, filename)
+            with urllib.request.urlopen(task.url, timeout=30) as resp:
+                total = int(resp.headers.get('Content-Length', 0) or 0)
+                task.total_bytes = total
+                downloaded = 0
+                last_t = time.time()
+                last_b = 0
+                with open(filepath, 'wb') as f:
+                    while True:
+                        if task._stop_event.is_set():
+                            task.status = DownloadStatus.PAUSED
+                            task.speed = 0
+                            task.error_msg = ""
+                            return
+                        chunk = resp.read(64 * 1024)
+                        if not chunk:
+                            break
+                        # Respect the scheduled download speed limit
+                        self._http_limiter.acquire(len(chunk))
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        task.downloaded_bytes = downloaded
+                        if total > 0:
+                            task.progress = (downloaded / total) * 100
+                        now = time.time()
+                        if now - last_t >= 1.0:
+                            task.speed = int((downloaded - last_b) / (now - last_t))
+                            last_t, last_b = now, downloaded
+            task.progress = 100.0
+            task.speed = 0
+            task.error_msg = ""
+            task.completed_at = time.time()
+            self._move_downloaded_files(task)
+            task.status = DownloadStatus.COMPLETED
+            logger.info(f"FTP download completed: {task.name}")
+        except Exception as e:
+            logger.error(f"FTP download error: {e}")
+            task.status = DownloadStatus.FAILED
+            task.error_msg = str(e)
 
     def _http_download_worker(self, task: DownloadTask, resume_offset=0):
         """HTTP download worker thread"""
+        if urllib.parse.urlparse(task.url).scheme == 'ftp':
+            self._ftp_download_worker(task)
+            return
         import requests
         from requests.adapters import HTTPAdapter
         from urllib3.util.retry import Retry
@@ -1309,16 +1995,21 @@ class DownloadManager:
             session.mount('http://', adapter)
             session.mount('https://', adapter)
 
-            # Prepare headers for resume
-            headers = {}
+            # identity: requests would otherwise decompress gzip and lie about Content-Length
+            headers = {'Accept-Encoding': 'identity'}
             if resume_offset > 0:
                 headers['Range'] = f'bytes={resume_offset}-'
 
             with session.get(task.url, stream=True, timeout=30, headers=headers) as response:
-                # Handle resume - if 416 (Range not satisfiable), start from beginning
+                # 416 means the range is past the end — start over
                 if resume_offset > 0 and response.status_code == 416:
                     resume_offset = 0
-                    headers = {}
+                    headers.pop('Range', None)
+                    response = session.get(task.url, stream=True, timeout=30, headers=headers)
+                # 200 (not 206) means the server ignored Range. Appending would corrupt the file.
+                elif resume_offset > 0 and response.status_code != 206:
+                    resume_offset = 0
+                    headers.pop('Range', None)
                     response = session.get(task.url, stream=True, timeout=30, headers=headers)
 
                 response.raise_for_status()
@@ -1340,8 +2031,8 @@ class DownloadManager:
                 filepath = os.path.join(task.save_path, filename)
                 task.name = filename
 
-                # Use append mode for resume
-                mode = 'ab' if resume_offset > 0 else 'wb'
+                # Use append mode only when the server actually honoured the range
+                mode = 'ab' if resume_offset > 0 and response.status_code == 206 else 'wb'
                 downloaded = resume_offset
                 start_time = time.time()
                 last_speed_time = start_time
@@ -1359,6 +2050,8 @@ class DownloadManager:
 
                         if not chunk:
                             break
+                        # Respect the scheduled download speed limit
+                        self._http_limiter.acquire(len(chunk))
                         f.write(chunk)
                         downloaded += len(chunk)
                         task.downloaded_bytes = downloaded
@@ -1387,27 +2080,28 @@ class DownloadManager:
             logger.error(f"HTTP download error: {e}")
             task.status = DownloadStatus.FAILED
             task.error_msg = str(e)
-            task.error_msg = str(e)
 
     def pause_task(self, task_id: str) -> bool:
         """Pause a download task"""
         task = self.tasks.get(task_id)
-        if not task:
+        if not task or task.status in (DownloadStatus.COMPLETED, DownloadStatus.FAILED):
             return False
 
-        task.user_paused = True  # Mark as user paused to prevent auto-recovery
-
-        if task.download_type in ('bt', 'magnet') and task.aria2_gid:
-            if self._aria2_pause(task.aria2_gid):
-                task.status = DownloadStatus.PAUSED
-                return True
-
-        if task.download_type == 'http':
-            if task.status == DownloadStatus.DOWNLOADING:
-                # Signal HTTP download thread to stop gracefully
-                task._stop_event.set()
-            # For both IDLE and DOWNLOADING, mark as PAUSED
+        if task.download_type in ('bt', 'magnet'):
+            if task.aria2_gid:
+                self._aria2_pause(task.aria2_gid)
+            task.user_paused = True
             task.status = DownloadStatus.PAUSED
+            task.speed = 0
+            task.upload_speed = 0
+            return True
+
+        if task.download_type in ('http', 'ftp'):
+            task.user_paused = True
+            if task.status == DownloadStatus.DOWNLOADING:
+                task._stop_event.set()
+            task.status = DownloadStatus.PAUSED
+            task.speed = 0
             task.error_msg = ""
             return True
 
@@ -1416,32 +2110,40 @@ class DownloadManager:
     def resume_task(self, task_id: str) -> bool:
         """Resume a download task"""
         task = self.tasks.get(task_id)
-        if not task:
+        if not task or task.status == DownloadStatus.COMPLETED:
             return False
 
-        task.user_paused = False  # Clear the user paused flag
+        task.user_paused = False
 
         if task.download_type in ('bt', 'magnet') and task.aria2_gid:
-            # Check if we can resume (under concurrent limit)
-            if self._count_active_downloads() >= self._max_concurrent:
-                # At limit - set to idle/queued instead of downloading
+            # Unpause even at the concurrency cap. aria2 will queue it as
+            # "waiting"; leaving it paused meant a full queue could never start it.
+            self._aria2_resume(task.aria2_gid)
+            if task.progress >= 100:
+                task.status = DownloadStatus.SEEDING
+            elif self._count_active_downloads() >= self._max_concurrent:
                 task.status = DownloadStatus.IDLE
                 task.error_msg = "等待中...（队列）"
-                logger.info(f"Task {task_id} queued on resume, at concurrent limit")
+            else:
+                task.status = DownloadStatus.DOWNLOADING
+                task.error_msg = ""
+            return True
+
+        if task.download_type in ('http', 'ftp'):
+            if self._count_active_downloads() >= self._max_concurrent:
+                task.status = DownloadStatus.IDLE
+                task.error_msg = "等待中...（队列）"
                 return True
-            if self._aria2_resume(task.aria2_gid):
+            task._stop_event.clear()
+            worker = getattr(task, '_worker', None)
+            if worker is not None and worker.is_alive():
                 task.status = DownloadStatus.DOWNLOADING
                 task.error_msg = ""
                 return True
-
-        if task.download_type == 'http':
-            # Reset stop event
-            task._stop_event.clear()
-            # If was PAUSED with downloaded bytes, resume from where we left off
-            # Otherwise just start fresh
-            resume_offset = task.downloaded_bytes if task.status == DownloadStatus.PAUSED and task.downloaded_bytes > 0 else 0
+            resume_offset = task.downloaded_bytes if task.downloaded_bytes > 0 else 0
             thread = threading.Thread(target=self._http_download_worker, args=(task, resume_offset))
             thread.daemon = True
+            task._worker = thread
             thread.start()
             task.status = DownloadStatus.DOWNLOADING
             task.error_msg = ""
@@ -1479,7 +2181,6 @@ class DownloadManager:
         except Exception as e:
             logger.error(f"Remove error: {e}")
             return False
-            return False
 
     def clear_completed(self) -> int:
         """Clear all completed tasks without deleting files. Returns count of cleared tasks."""
@@ -1514,34 +2215,22 @@ class DownloadManager:
         if task.user_paused:
             return
 
+        if getattr(task, '_finalizing', False):
+            return
+
         if not task.aria2_gid:
             return
 
-        # Try to get status with stored GID first
         status = self._aria2_get_status(task.aria2_gid)
-
-        # If status is None or GID not found, or metadata complete but content elsewhere, find correct GID
-        gid_switched = False
         if not status or self._is_metadata_complete_only(status):
-            if task.download_type == 'magnet':
-                info_hash = self._extract_infohash_from_magnet(task.url)
-                if info_hash:
-                    correct_gid = self._find_gid_by_infohash(info_hash)
-                    if correct_gid and correct_gid != task.aria2_gid:
-                        task.aria2_gid = correct_gid
-                        status = self._aria2_get_status(correct_gid)
-                        gid_switched = True
-
-        if not status:
-            logger.warning(f"Failed to get status for task {task.id}, GID: {task.aria2_gid}")
-            return
-
-        # After GID switch, re-check status to get proper files info
-        if gid_switched:
+            self._bind_live_gid(task)
             status = self._aria2_get_status(task.aria2_gid)
 
         if not status:
-            logger.warning(f"Failed to get status for task {task.id}, GID: {task.aria2_gid}")
+            # Try once to archive a finished download whose engine entry has gone.
+            # Do not retry every second — that is what the 完成 button is for.
+            if task.status != DownloadStatus.SEEDING and task.progress >= 100:
+                self._finalize_completed_download(task, force=False)
             return
 
         try:
@@ -1570,7 +2259,6 @@ class DownloadManager:
 
             if aria2_status == "active":
                 if is_metadata_only and not has_actual_content:
-                    # Metadata received, waiting for peers to start downloading content
                     if task.metadata_received_at == 0:
                         task.metadata_received_at = time.time()
                     elapsed = time.time() - task.metadata_received_at
@@ -1579,22 +2267,26 @@ class DownloadManager:
                     task.progress = 0
                     task.total_bytes = 0
                     task.downloaded_bytes = 0
+                elif self._content_finished(status):
+                    # Already offered the 完成 button: just refresh the upload rate.
+                    if task.status == DownloadStatus.SEEDING:
+                        self._mark_seeding(task, status)
+                    else:
+                        self._on_bt_completed(task, files)
                 else:
-                    # Real content is being downloaded
                     task.metadata_received_at = 0
                     task.error_msg = ""
+                    task.status = DownloadStatus.DOWNLOADING
                     if task.total_bytes > 0:
                         task.progress = (task.downloaded_bytes / task.total_bytes) * 100
-                        # Check if download is actually complete
-                        if task.downloaded_bytes >= task.total_bytes:
-                            # 下载完成：停止做种 -> 移动到指定目录 -> 标记完成
-                            self._on_bt_completed(task, files)
-                        else:
-                            task.status = DownloadStatus.DOWNLOADING
 
             elif aria2_status == "paused":
-                task.status = DownloadStatus.PAUSED
+                if not task.user_paused and task.progress >= 100:
+                    task.status = DownloadStatus.SEEDING
+                else:
+                    task.status = DownloadStatus.PAUSED
                 task.metadata_received_at = 0
+                task.speed = 0
 
             elif aria2_status == "waiting":
                 task.status = DownloadStatus.IDLE
@@ -1602,7 +2294,6 @@ class DownloadManager:
 
             elif aria2_status == "complete":
                 if is_metadata_only and not has_actual_content:
-                    # Metadata is complete, still waiting for content download
                     if task.metadata_received_at == 0:
                         task.metadata_received_at = time.time()
                     elapsed = time.time() - task.metadata_received_at
@@ -1612,47 +2303,42 @@ class DownloadManager:
                     task.total_bytes = 0
                     task.downloaded_bytes = 0
                 else:
-                    # Real content has been downloaded
                     self._on_bt_completed(task, files)
 
             elif aria2_status == "error":
                 task.metadata_received_at = 0
-                error_code = status.get("errorCode", "")
-                error_msg = status.get("errorMessage", "Unknown error")
-                # Only mark as failed for certain errors, not for resource not found
+                error_code = str(status.get("errorCode", ""))
+                error_msg = status.get("errorMessage") or "未知错误"
+                task.status = DownloadStatus.FAILED
+                task.speed = 0
                 if error_code == "12":
-                    # Resource already exists - this is ok, don't fail
-                    task.status = DownloadStatus.IDLE
                     task.error_msg = "资源已在下载列表中"
-                elif error_msg:
-                    task.status = DownloadStatus.IDLE
-                    task.error_msg = f"下载暂停: {error_msg}"
                 else:
-                    task.status = DownloadStatus.IDLE
-                    task.error_msg = f"下载暂停（错误码: {error_code}）"
+                    task.error_msg = f"下载失败: {error_msg}"
 
             elif aria2_status == "stopped":
-                # Stopped - don't mark as failed, just show as paused/waiting
                 task.metadata_received_at = 0
                 if has_actual_content and not is_metadata_only:
                     self._on_bt_completed(task, files)
-                else:
+                elif task.status != DownloadStatus.PAUSED:
                     task.status = DownloadStatus.IDLE
                     task.error_msg = "等待下载..."
 
-            # Only update error message if not already set and no error occurred
-            if not task.error_msg and status.get("errorMessage") and aria2_status == "active":
-                task.error_msg = status["errorMessage"]
-            if files and not task.name:
-                task.name = os.path.basename(files[0]["path"])
+            bt_name = ((status.get("bittorrent") or {}).get("info") or {}).get("name")
+            if bt_name and task.name in ("", "Magnet Download", "Untitled"):
+                task.name = bt_name
+            elif files and task.name in ("", "Magnet Download", "Untitled"):
+                path = files[0].get("path", "")
+                if path and "[METADATA]" not in path:
+                    task.name = os.path.basename(path)
 
         except Exception as e:
             logger.debug(f"Progress update error: {e}")
 
     def pause_all(self) -> bool:
-        """Pause all downloads"""
+        """Pause all downloads, including tasks that are still seeding."""
         for task in self.tasks.values():
-            if task.status == DownloadStatus.DOWNLOADING:
+            if task.status in (DownloadStatus.DOWNLOADING, DownloadStatus.SEEDING, DownloadStatus.IDLE):
                 self.pause_task(task.id)
         return True
 
@@ -1666,7 +2352,7 @@ class DownloadManager:
     def get_stats(self) -> dict:
         """Get download statistics"""
         result = self._aria2_call("aria2.getGlobalStat", [])
-        if "result" in result:
+        if isinstance(result, dict) and "result" in result:
             return result["result"]
         return {}
 
@@ -1705,6 +2391,22 @@ def progress_updater():
 
 progress_thread = threading.Thread(target=progress_updater, daemon=True)
 progress_thread.start()
+
+# Archive worker: retries moving finished payloads into the download directory
+archive_thread = threading.Thread(target=manager._archive_worker, daemon=True)
+archive_thread.start()
+
+# Bandwidth scheduler: re-evaluates the time windows and applies the limits
+def bandwidth_scheduler():
+    while True:
+        try:
+            manager.apply_bandwidth_limits()
+        except Exception as e:
+            logger.debug(f"bandwidth scheduler error: {e}")
+        time.sleep(20)
+
+bandwidth_thread = threading.Thread(target=bandwidth_scheduler, daemon=True)
+bandwidth_thread.start()
 
 # =============================================================================
 # API Routes
@@ -1756,6 +2458,15 @@ def resume_task(task_id):
         return jsonify({'message': 'resumed'})
     return jsonify({'error': 'Failed to resume'}), 500
 
+@app.route('/api/tasks/<task_id>/finish', methods=['POST'])
+def finish_task(task_id):
+    """Stop seeding and archive the download so the files can be used."""
+    ok, message = manager.finish_task(task_id)
+    task = manager.get_task(task_id)
+    if ok:
+        return jsonify({'message': message, 'task': _task_to_dict(task) if task else None})
+    return jsonify({'error': message}), 400
+
 @app.route('/api/tasks/<task_id>', methods=['DELETE'])
 def remove_task(task_id):
     """Remove a task"""
@@ -1786,6 +2497,11 @@ def clear_completed():
 def get_stats():
     """Get download statistics"""
     return jsonify(manager.get_stats())
+
+@app.route('/api/bandwidth', methods=['GET'])
+def get_bandwidth():
+    """Get the bandwidth limits currently in force"""
+    return jsonify(manager.get_bandwidth_status())
 
 @app.route('/api/settings', methods=['GET'])
 def get_settings():
@@ -1849,12 +2565,12 @@ def login():
 
 @app.route('/api/auth/status', methods=['GET'])
 def auth_status():
-    """Check auth status"""
-    # This route is exempt from session check
-    must_change = manager._settings.get('mustChangePassword', False)
+    """Check whether the presented token is still valid."""
+    token = request.headers.get('X-Session-Token', '')
+    valid = bool(token and verify_token(token))
     return jsonify({
-        'authenticated': True,
-        'mustChangePassword': must_change
+        'authenticated': valid,
+        'mustChangePassword': manager._settings.get('mustChangePassword', False) if valid else False
     })
 
 @app.route('/api/auth/change-password', methods=['POST'])
@@ -1871,10 +2587,7 @@ def change_password():
 
 @app.route('/api/auth/logout', methods=['POST'])
 def logout():
-    """Logout and invalidate session"""
-    token = request.headers.get('X-Session-Token', '')
-    if token in _sessions:
-        del _sessions[token]
+    """Logout. Tokens expire on their own; nothing server-side to revoke."""
     return jsonify({'success': True})
 
 # =============================================================================
@@ -1883,9 +2596,23 @@ def logout():
 
 def _get_save_dir():
     """Get the actual save directory path"""
-    path = manager._downloads_dir
-    logger.info(f"_get_save_dir called, returning: {path}")
-    return path
+    return manager._downloads_dir
+
+def _safe_name(name: str) -> str:
+    """Reject names that could escape the download directory."""
+    name = (name or '').replace('\x00', '').strip()
+    if not name or name in ('.', '..') or '/' in name or '\\' in name or '\n' in name or '\r' in name:
+        raise ValueError('名称不合法')
+    return name
+
+def _resolve_under(base: str, rel: str) -> str:
+    """Resolve rel under base, rejecting traversal such as ../ or a sibling prefix."""
+    base_real = os.path.realpath(base)
+    rel = (rel or '').replace('\x00', '').strip().lstrip('/').lstrip('\\')
+    target = os.path.realpath(os.path.join(base_real, rel)) if rel else base_real
+    if os.path.commonpath([base_real, target]) != base_real:
+        raise ValueError('Invalid path')
+    return target
 
 @app.route('/api/files', methods=['GET'])
 def list_files():
@@ -1894,13 +2621,9 @@ def list_files():
     sort_order = request.args.get('sort', 'name')  # 'name', 'date_asc', 'date_desc'
     base_dir = _get_save_dir()
 
-    if rel_path:
-        target_dir = os.path.join(base_dir, rel_path)
-    else:
-        target_dir = base_dir
-
-    # Security check - ensure path is within base_dir
-    if not target_dir.startswith(base_dir):
+    try:
+        target_dir = _resolve_under(base_dir, rel_path)
+    except ValueError:
         return jsonify({'error': 'Invalid path'}), 400
 
     if not os.path.exists(target_dir):
@@ -1949,19 +2672,15 @@ def create_directory():
 
     rel_path = data.get('path', '').lstrip('/')
     name = data.get('name', '').strip()
-
     if not name:
         return jsonify({'error': 'Name cannot be empty'}), 400
 
     base_dir = _get_save_dir()
-    if rel_path:
-        target_dir = os.path.join(base_dir, rel_path)
-    else:
-        target_dir = base_dir
-
-    # Security check
-    if not target_dir.startswith(base_dir):
-        return jsonify({'error': 'Invalid path'}), 400
+    try:
+        name = _safe_name(name)
+        target_dir = _resolve_under(base_dir, rel_path)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
 
     new_dir = os.path.join(target_dir, name)
     try:
@@ -1987,11 +2706,13 @@ def rename_item():
         return jsonify({'error': 'Name cannot be empty'}), 400
 
     base_dir = _get_save_dir()
-    old_path = os.path.join(base_dir, rel_path)
-
-    # Security check
-    if not old_path.startswith(base_dir):
-        return jsonify({'error': 'Invalid path'}), 400
+    try:
+        new_name = _safe_name(new_name)
+        old_path = _resolve_under(base_dir, rel_path)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    if old_path == os.path.realpath(base_dir):
+        return jsonify({'error': '不能重命名根目录'}), 400
 
     new_path = os.path.join(os.path.dirname(old_path), new_name)
 
@@ -2018,12 +2739,13 @@ def delete_items():
     errors = []
 
     for rel_path in paths:
-        rel_path = rel_path.lstrip('/')
-        target_path = os.path.join(base_dir, rel_path)
-
-        # Security check
-        if not target_path.startswith(base_dir):
+        try:
+            target_path = _resolve_under(base_dir, rel_path)
+        except ValueError:
             errors.append({'path': rel_path, 'error': 'Invalid path'})
+            continue
+        if target_path == os.path.realpath(base_dir):
+            errors.append({'path': rel_path, 'error': '不能删除根目录'})
             continue
 
         try:
@@ -2053,10 +2775,9 @@ def move_items():
         return jsonify({'error': 'No paths provided'}), 400
 
     base_dir = _get_save_dir()
-    target_dir = os.path.join(base_dir, target_rel) if target_rel else base_dir
-
-    # Security check
-    if not target_dir.startswith(base_dir):
+    try:
+        target_dir = _resolve_under(base_dir, target_rel)
+    except ValueError:
         return jsonify({'error': 'Invalid target path'}), 400
 
     if not os.path.exists(target_dir):
@@ -2066,14 +2787,15 @@ def move_items():
     errors = []
 
     for rel_path in paths:
-        rel_path = rel_path.lstrip('/')
-        src_path = os.path.join(base_dir, rel_path)
-        new_path = os.path.join(target_dir, os.path.basename(src_path))
-
-        # Security check
-        if not src_path.startswith(base_dir):
+        try:
+            src_path = _resolve_under(base_dir, rel_path)
+        except ValueError:
             errors.append({'path': rel_path, 'error': 'Invalid path'})
             continue
+        if src_path == os.path.realpath(base_dir):
+            errors.append({'path': rel_path, 'error': 'Invalid path'})
+            continue
+        new_path = os.path.join(target_dir, os.path.basename(src_path))
 
         # Check if target already exists
         if os.path.exists(new_path):
@@ -2103,21 +2825,18 @@ def copy_items():
         return jsonify({'error': 'No paths provided'}), 400
 
     base_dir = _get_save_dir()
-    target_dir = os.path.join(base_dir, target_rel) if target_rel else base_dir
-
-    # Security check
-    if not target_dir.startswith(base_dir):
+    try:
+        target_dir = _resolve_under(base_dir, target_rel)
+    except ValueError:
         return jsonify({'error': 'Invalid target path'}), 400
 
     copied = []
     errors = []
 
     for rel_path in paths:
-        rel_path = rel_path.lstrip('/')
-        src_path = os.path.join(base_dir, rel_path)
-
-        # Security check
-        if not src_path.startswith(base_dir):
+        try:
+            src_path = _resolve_under(base_dir, rel_path)
+        except ValueError:
             errors.append({'path': rel_path, 'error': 'Invalid path'})
             continue
 
@@ -2155,10 +2874,9 @@ def download_file():
         return jsonify({'error': 'path is required'}), 400
 
     base_dir = _get_save_dir()
-    file_path = os.path.join(base_dir, rel_path)
-
-    # Security check
-    if not file_path.startswith(base_dir):
+    try:
+        file_path = _resolve_under(base_dir, rel_path)
+    except ValueError:
         return jsonify({'error': 'Invalid path'}), 400
 
     if not os.path.exists(file_path):
@@ -2177,6 +2895,17 @@ def download_file():
 def health_check():
     """Health check"""
     return jsonify({'status': 'ok'})
+
+@app.route('/api/version', methods=['GET'])
+def get_version():
+    """Product version, features and recent changes"""
+    return jsonify({
+        'name': APP_NAME,
+        'version': APP_VERSION,
+        'tagline': APP_TAGLINE,
+        'features': APP_FEATURES,
+        'changelog': APP_CHANGELOG,
+    })
 
 @app.route('/api/debug/paths', methods=['GET'])
 def debug_paths():

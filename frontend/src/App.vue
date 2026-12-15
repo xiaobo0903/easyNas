@@ -4,14 +4,15 @@ import { computed } from 'vue'
 
 const themeOverrides = {
   common: {
-    primaryColor: '#0071e3',
-    primaryColorHover: '#0077ed',
-    primaryColorPressed: '#005bb5',
-    successColor: '#34c759',
-    warningColor: '#ff9f0a',
-    errorColor: '#ff3b30',
-    borderRadius: '8px',
-    fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif"
+    primaryColor: '#0e7c66',
+    primaryColorHover: '#0b6553',
+    primaryColorPressed: '#095446',
+    primaryColorSuppl: '#0e7c66',
+    successColor: '#1c7c45',
+    warningColor: '#b86e00',
+    errorColor: '#c53636',
+    borderRadius: '10px',
+    fontFamily: '"SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Segoe UI", system-ui, sans-serif'
   }
 }
 </script>

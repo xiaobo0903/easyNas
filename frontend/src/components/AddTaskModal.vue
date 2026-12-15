@@ -139,7 +139,7 @@ function handleOverlayClick(e) {
 .modal-close:hover { background: var(--surface-hover); color: var(--fg); }
 .modal-close svg { width: 18px; height: 18px; }
 
-.modal-body { padding: 35px 20px; text-align: left; }
+.modal-body { padding: 20px; text-align: left; }
 
 .form-group { margin-bottom: 16px; text-align: left; }
 
@@ -152,7 +152,8 @@ function handleOverlayClick(e) {
 }
 
 .form-input {
-  width: calc(100% - 60px);
+  width: 100%;
+  box-sizing: border-box;
   padding: 10px 12px;
   background: var(--bg);
   border: 1px solid var(--border);

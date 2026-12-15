@@ -186,12 +186,12 @@ function handleKeydown(e) {
   width: 72px;
   height: 72px;
   margin: 0 auto 20px;
-  background: linear-gradient(135deg, var(--accent) 0%, #6366f1 100%);
+  background: var(--accent);
   border-radius: 20px;
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 10px 40px rgba(99, 102, 241, 0.3);
+  box-shadow: 0 12px 28px rgba(14, 124, 102, 0.28);
 }
 
 .logo svg {
@@ -259,7 +259,9 @@ function handleKeydown(e) {
 .login-right {
   flex: 1.2;
   min-height: 100vh;
-  background: linear-gradient(135deg, #1a1a2e 0%, #2d2d44 50%, #16162a 100%);
+  background:
+    radial-gradient(520px 320px at 20% 80%, rgba(30, 143, 120, 0.28), transparent 60%),
+    linear-gradient(165deg, #12202c 0%, #0e1a24 70%);
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -272,20 +274,11 @@ function handleKeydown(e) {
 .login-right::before {
   content: '';
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background:
-    radial-gradient(ellipse at 30% 70%, rgba(99, 102, 241, 0.2) 0%, transparent 50%),
-    radial-gradient(ellipse at 70% 30%, rgba(139, 92, 246, 0.15) 0%, transparent 50%),
-    radial-gradient(ellipse at 50% 50%, rgba(99, 102, 241, 0.08) 0%, transparent 60%);
-  animation: pulse 15s ease-in-out infinite;
-}
-
-@keyframes pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.8; transform: scale(1.05); }
+  inset: 0;
+  background-image: linear-gradient(rgba(255,255,255,0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,0.04) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(circle at 40% 50%, black, transparent 75%);
 }
 
 .features {
